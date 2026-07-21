@@ -192,9 +192,18 @@ class CommandHandler:
         channel_fallback: NotifyCallback | None = None,
     ) -> None:
         started = time.monotonic()
-        await feedback(format_searching())
+        searching_task: asyncio.Task[None] | None = None
+        if session.queue.is_idle:
+            await feedback(format_searching())
+        else:
+            searching_task = asyncio.create_task(
+                feedback(format_searching()),
+                name="play-searching",
+            )
 
         match = await self._resolve_match(command, feedback, search_task=search_task)
+        if searching_task is not None:
+            await searching_task
         if match is None:
             return
 
@@ -217,14 +226,7 @@ class CommandHandler:
             )
             session.schedule_playback(announce=False)
         else:
-
-            async def _announce_queued() -> None:
-                try:
-                    await feedback(format_queued(match.display_name, match.track_count))
-                except Exception:
-                    logger.exception("Queued announcement failed")
-
-            asyncio.create_task(_announce_queued(), name="queue-announce")
+            await feedback(format_queued(match.display_name, match.track_count))
 
         logger.debug(
             "Play command finished channel_id=%s total_ms=%.0f",

@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, NamedTuple
 
 from melody.logging import get_logger
 from melody.mumble.pymumble_util import (
@@ -34,6 +34,15 @@ _CHANNEL_JOIN_RETRIES = 10
 _CHANNEL_JOIN_DELAY = 0.03
 _PCM_STOP = object()
 _DISCONNECT_TIMEOUT = 4.0
+
+
+class _ChatOutbound(NamedTuple):
+    """Channel/whisper text routed through the PCM writer to avoid pymumble races."""
+
+    kind: str
+    target_id: int
+    message: str
+    done: asyncio.Future[bool] | None
 
 
 class MumbleConnection:
@@ -208,6 +217,11 @@ class MumbleConnection:
             item = self._pcm_queue.get()
             if item is _PCM_STOP:
                 break
+            if isinstance(item, _ChatOutbound):
+                ok = self._dispatch_chat_sync(item)
+                if item.done is not None and self._loop is not None:
+                    self._loop.call_soon_threadsafe(item.done.set_result, ok)
+                continue
             if isinstance(item, list):
                 self._send_pcm_batch_sync(item)
             elif isinstance(item, (bytes, bytearray)):
@@ -491,7 +505,29 @@ class MumbleConnection:
         await self.join_channel(0)
 
     async def send_channel_message(self, channel_id: int, message: str) -> bool:
+        if self._routes_chat_via_pcm():
+            return await self._enqueue_chat("channel", channel_id, message)
         return await self._run_sync(self._send_channel_message_sync, channel_id, message)
+
+    def _routes_chat_via_pcm(self) -> bool:
+        return (
+            self._stereo
+            and self._pcm_writer is not None
+            and self._pcm_writer.is_alive()
+        )
+
+    async def _enqueue_chat(self, kind: str, target_id: int, message: str) -> bool:
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[bool] = loop.create_future()
+        self._pcm_queue.put(_ChatOutbound(kind, target_id, message, done))
+        return await done
+
+    def _dispatch_chat_sync(self, item: _ChatOutbound) -> bool:
+        if item.kind == "channel":
+            return self._send_channel_message_sync(item.target_id, item.message)
+        if item.kind == "whisper":
+            return self._whisper_user_sync(item.target_id, item.message)
+        return False
 
     def _send_channel_message_sync(self, channel_id: int, message: str) -> bool:
         if self._mumble is None or not self.is_connected:
@@ -535,6 +571,8 @@ class MumbleConnection:
         return False
 
     async def whisper_user(self, session_id: int, message: str) -> bool:
+        if self._routes_chat_via_pcm():
+            return await self._enqueue_chat("whisper", session_id, message)
         return await self._run_sync(self._whisper_user_sync, session_id, message)
 
     def _whisper_user_sync(self, session_id: int, message: str) -> bool:

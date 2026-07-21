@@ -93,20 +93,12 @@ class ChannelSession:
 
     async def send_message(self, message: str) -> bool:
         """Post to channel chat, retrying until joined or timeout."""
-        if self._joined:
-            try:
-                result = await self._send_message(message)
-                if result is not False:
-                    return True
-            except Exception:
-                logger.exception(
-                    "Channel message failed channel_id=%s",
-                    self.channel_id,
-                )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 5.0
         while loop.time() < deadline:
-            await self.ensure_joined()
+            if not self._joined and not await self.ensure_joined():
+                await asyncio.sleep(0.1)
+                continue
             try:
                 result = await self._send_message(message)
                 if result is not False:
@@ -124,8 +116,7 @@ class ChannelSession:
         return False
 
     async def ensure_joined(self) -> bool:
-        if self._joined and self._is_in_channel is not None and await self._is_in_channel():
-            self._cancel_grace_timer()
+        if self._joined:
             return True
         if self._is_in_channel is not None and await self._is_in_channel():
             self._joined = True
