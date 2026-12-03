@@ -7,9 +7,73 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from melody.models import PlaybackState, QueueItem, Track
+from melody.models import PlaybackState, QueueItem, RepeatMode, Track
 from melody.playback.engine import PlaybackEngine
+from melody.playback.ffmpeg import PCM_FRAME_BYTES, FFmpegTranscoder
 from melody.playback.queue import QueueManager
+
+
+async def test_ffmpeg_only_pads_the_final_partial_frame() -> None:
+    reader = asyncio.StreamReader()
+    transcoder = FFmpegTranscoder()
+    transcoder._process = MagicMock(stdout=reader)
+    frames = transcoder.read_pcm_frames()
+    first_frame = asyncio.create_task(anext(frames))
+
+    reader.feed_data(b"a" * 100)
+    await asyncio.sleep(0)
+    assert not first_frame.done()
+    reader.feed_data(b"b" * (PCM_FRAME_BYTES - 100) + b"tail")
+    reader.feed_eof()
+
+    assert await first_frame == b"a" * 100 + b"b" * (PCM_FRAME_BYTES - 100)
+    assert await anext(frames) == b"tail".ljust(PCM_FRAME_BYTES, b"\x00")
+    assert await anext(frames, None) is None
+
+
+async def test_audio_batch_survives_handoff_and_respects_prebuffer_cap() -> None:
+    frames = [bytes([index]) * PCM_FRAME_BYTES for index in range(8)]
+
+    async def read_frames():
+        for frame in frames:
+            yield frame
+
+    transcoder = MagicMock(
+        start_from_url=AsyncMock(), read_pcm_frames=read_frames, stop=AsyncMock(return_value=0)
+    )
+    send_pcm = AsyncMock()
+    send_batch = AsyncMock()
+    engine = PlaybackEngine(
+        subsonic=MagicMock(stream_url=MagicMock(return_value="http://example.test/stream")),
+        queue=QueueManager(),
+        send_pcm=send_pcm,
+        send_pcm_batch=send_batch,
+        get_buffer_size=lambda: 0.0,
+        pcm_prebuffer_batch_size=8,
+        pcm_max_prebuffer_frames=6,
+    )
+    item = QueueItem(Track("1", "Song", "Artist"))
+
+    with patch("melody.playback.engine.FFmpegTranscoder", return_value=transcoder):
+        assert await engine._play_item(item)
+
+    assert send_batch.await_args.args[0] == frames[:6]
+    assert [call.args[0] for call in send_pcm.await_args_list] == frames[6:]
+
+
+async def test_failed_track_does_not_repeat_forever() -> None:
+    queue = QueueManager()
+    queue.enqueue([QueueItem(Track("1", "Song", "Artist"))])
+    queue.set_repeat_mode(RepeatMode.TRACK)
+    engine = PlaybackEngine(
+        subsonic=MagicMock(), queue=queue, send_pcm=AsyncMock(), get_buffer_size=lambda: 0.0
+    )
+    engine._play_item = AsyncMock(side_effect=[False, asyncio.CancelledError()])
+
+    await engine._playback_loop(engine._playback_generation)
+
+    engine._play_item.assert_awaited_once()
+    assert queue.is_idle
 
 
 @pytest.mark.asyncio

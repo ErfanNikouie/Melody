@@ -48,6 +48,20 @@ def _make_orchestrator() -> MumbleOrchestrator:
     return MumbleOrchestrator(settings, parser, handler, pool)
 
 
+async def test_search_whisper_replies_without_acquiring_player() -> None:
+    orchestrator = _make_orchestrator()
+    orchestrator._pool.acquire = AsyncMock()
+    orchestrator._coordinator.whisper = AsyncMock()
+    orchestrator._handler._search.search_top = AsyncMock(return_value=[])
+    message = ParsedTextMessage(19, "user", "/search song --page 2", 5, "Music", True, None)
+
+    await orchestrator._dispatch_coordinator_text(message)
+
+    orchestrator._pool.acquire.assert_not_awaited()
+    assert orchestrator._coordinator.whisper.await_args.args[0] == 19
+    assert "No results on page 2" in orchestrator._coordinator.whisper.await_args.args[1]
+
+
 @pytest.mark.asyncio
 async def test_ensure_player_listener_rebinds_after_stale_queue() -> None:
     orchestrator = _make_orchestrator()

@@ -51,21 +51,23 @@ class PcmPacer:
 
         delay = self._next_frame_at - now
 
-        if buffer_sec < self._target_buffer * 0.5:
-            # Queue ran dry — feed immediately and resync the clock.
-            self._next_frame_at = now + self._frame_duration
+        if delay < -RESYNC_LAG_SEC:
+            self._next_frame_at = now
             return 0.0
+
+        if buffer_sec < self._target_buffer * 0.5:
+            # Feed up to one frame early while keeping the long-term rate fixed.
+            delay -= self._frame_duration
 
         if buffer_sec > self._max_buffer:
             delay = max(delay, self._frame_duration * 0.5)
 
-        if delay < -RESYNC_LAG_SEC:
-            self._next_frame_at = now + self._frame_duration
-            return 0.0
-
         return max(0.0, delay)
 
     async def wait(self, loop: asyncio.AbstractEventLoop) -> None:
+        while self._get_buffer_size() >= self._max_buffer:
+            await asyncio.sleep(self._frame_duration)
+            self._next_frame_at = loop.time()
         delay = self.delay_before_next_frame(loop)
         if delay > 0:
             await asyncio.sleep(delay)

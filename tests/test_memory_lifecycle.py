@@ -70,6 +70,33 @@ async def test_player_pool_rolls_back_failed_join() -> None:
     assert pool._free_slots == [1, 2]  # noqa: SLF001
 
 
+async def test_concurrent_requests_wait_for_the_same_player_startup() -> None:
+    pool = PlayerPool(Settings(**_minimal_env()), subsonic=object())
+    pool.set_loop(asyncio.get_running_loop())
+    started = asyncio.Event()
+    connected = asyncio.Event()
+
+    async def start(_loop):
+        started.set()
+        await connected.wait()
+
+    with (
+        patch.object(MumbleConnection, "start", AsyncMock(side_effect=start)) as connection_start,
+        patch("melody.mumble.channel_session.ChannelSession.ensure_joined", AsyncMock(return_value=True)),
+    ):
+        first = asyncio.create_task(pool.acquire(5, "Music"))
+        await started.wait()
+        second = asyncio.create_task(pool.acquire(5, "Music"))
+        await asyncio.sleep(0)
+        assert not second.done()
+        connected.set()
+        (player, created), (same_player, another_created) = await asyncio.gather(first, second)
+
+    connection_start.assert_awaited_once()
+    assert player is same_player and created and not another_created
+    await pool.stop_all()
+
+
 @pytest.mark.asyncio
 async def test_connection_stop_clears_text_handler() -> None:
     connection = MumbleConnection("localhost", 64738, "bot", "", on_text=lambda _m: None)

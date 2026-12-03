@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from html import escape
 
 from melody.models import PlaybackState, PlaybackStatus, QueueItem, SearchMatch, Track
@@ -10,6 +11,7 @@ _NOW_PLAYING_COLOR = "#6ab7ff"
 _ACCENT_COLOR = "#b0bec5"
 _PAUSED_COLOR = "#ffb74d"
 _BUFFERING_COLOR = "#ffd54f"
+_SEARCH_MESSAGE_BYTES = 4000
 
 
 def _e(text: str) -> str:
@@ -84,14 +86,20 @@ def format_now_playing(track: Track) -> str:
 def format_playing(match_name: str, track_count: int | None = None) -> str:
     detail = _e(match_name)
     if track_count is not None and track_count > 1:
-        return f"▶️ <b>Playing</b> {detail} <span style=\"color:{_ACCENT_COLOR}\">({track_count} tracks)</span>"
+        return (
+            f"▶️ <b>Playing</b> {detail} "
+            f'<span style="color:{_ACCENT_COLOR}">({track_count} tracks)</span>'
+        )
     return f"▶️ <b>Playing</b> {detail}"
 
 
 def format_queued(match_name: str, track_count: int | None = None) -> str:
     detail = _e(match_name)
     if track_count is not None and track_count > 1:
-        return f"➕ <b>Queued</b> {detail} <span style=\"color:{_ACCENT_COLOR}\">({track_count} tracks)</span>"
+        return (
+            f"➕ <b>Queued</b> {detail} "
+            f'<span style="color:{_ACCENT_COLOR}">({track_count} tracks)</span>'
+        )
     return f"➕ <b>Queued</b> {detail}"
 
 
@@ -129,7 +137,9 @@ def format_volume_usage() -> str:
     return "ℹ️ <b>Usage:</b> <code>volume [0-100 | up | down | +N | -N]</code>"
 
 
-def format_no_results() -> str:
+def format_no_results(*, page: int | None = None) -> str:
+    if page is not None and page > 1:
+        return f"🔍 <b>No results on page {page}</b>"
     return "🔍 <b>No results found</b>"
 
 
@@ -169,25 +179,39 @@ def format_no_previous() -> str:
     return "⏮️ <b>No previous track</b>"
 
 
-def format_search_results(results: list[SearchMatch]) -> str:
-    lines = [
-        f'🔍 <b>Search results</b> <span style="color:{_ACCENT_COLOR}">({len(results)})</span>',
-        "─" * 24,
-    ]
+def format_search_result_messages(
+    results: list[SearchMatch], *, page: int | None = None
+) -> Iterator[str]:
+    page_label = f"Page {page} · " if page is not None else ""
+    header = (
+        f'🔍 <b>Search results</b> '
+        f'<span style="color:{_ACCENT_COLOR}">({page_label}{len(results)})</span>'
+        f'<br/>{"─" * 24}'
+    )
+    lines = [header]
+    header_bytes = len(header.encode())
+    size = header_bytes
     for index, match in enumerate(results, start=1):
-        name = _e(match.display_name)
-        if match.kind == "album":
-            detail = f"💿 {name}"
+        name = match.display_name
+        if len(name) > 250:
+            name = name[:249] + "…"
+        detail = _e(name)
+        if match.kind in ("album", "playlist"):
+            icon = "💿" if match.kind == "album" else "📋"
+            detail = f"{icon} {detail}"
             if match.track_count > 1:
-                detail += f' <span style="color:{_ACCENT_COLOR}">({match.track_count} tracks)</span>'
-        elif match.kind == "playlist":
-            detail = f"📋 {name}"
-            if match.track_count > 1:
-                detail += f' <span style="color:{_ACCENT_COLOR}">({match.track_count} tracks)</span>'
-        else:
-            detail = name
-        lines.append(f'<span style="color:{_ACCENT_COLOR}">{index}.</span> {detail}')
-    return "<br/>".join(lines)
+                detail += (
+                    f' <span style="color:{_ACCENT_COLOR}">({match.track_count} tracks)</span>'
+                )
+        line = f'<span style="color:{_ACCENT_COLOR}">{index}.</span> {detail}'
+        line_bytes = len(line.encode()) + len("<br/>")
+        if size + line_bytes > _SEARCH_MESSAGE_BYTES:
+            yield "<br/>".join(lines)
+            lines = [header]
+            size = header_bytes
+        lines.append(line)
+        size += line_bytes
+    yield "<br/>".join(lines)
 
 
 def _list_window_bounds(total: int, current_index: int, window_size: int) -> tuple[int, int]:
@@ -240,52 +264,43 @@ def format_queue_list(
             f"Showing {shown} of {total}</span>"
         )
 
-    entries: list[tuple[str, QueueItem | None]] = []
-    for item in history:
-        entries.append(("history", item))
-    if current is not None:
-        entries.append(("current", current))
-    for item in upcoming:
-        entries.append(("upcoming", item))
-
     lines.append("─" * 24)
     if window_start > 0:
         lines.append(f'<span style="color:{_ACCENT_COLOR}">… {window_start} earlier</span>')
 
-    visible = entries[window_start:window_end]
-    for offset, (kind, item) in enumerate(visible):
-        position = window_start + offset
+    upcoming_start = played + (current is not None)
+    for position in range(window_start, window_end):
         track_number = position + 1
-        if kind == "history" and item is not None:
+        if position < played:
             lines.append(
                 f'<span style="color:{_ACCENT_COLOR}">✓ {track_number}.</span> '
-                f"{format_track_line(item.track)}"
+                f"{format_track_line(history[position].track)}"
             )
             continue
 
-        if kind == "current" and item is not None:
+        if current is not None and position == played:
             if status is not None and status.track is not None and status.is_active:
                 lines.append(format_state_label(status.state))
                 lines.append(
                     f'<span style="color:{_ACCENT_COLOR}">{track_number}.</span> '
-                    f'<span style="color:{_NOW_PLAYING_COLOR}"><b>{format_track_line(status.track)}</b></span>'
+                    f'<span style="color:{_NOW_PLAYING_COLOR}">'
+                    f"<b>{format_track_line(status.track)}</b></span>"
                 )
                 lines.append(format_progress_line(status.elapsed_seconds, status.total_seconds))
             else:
                 lines.append(
                     f'<span style="color:{_ACCENT_COLOR}">{track_number}.</span> '
-                    f'▶️ <span style="color:{_NOW_PLAYING_COLOR}"><b>{format_track_line(item.track)}</b></span>'
+                    f'▶️ <span style="color:{_NOW_PLAYING_COLOR}">'
+                    f"<b>{format_track_line(current.track)}</b></span>"
                 )
-            next_kind = visible[offset + 1][0] if offset + 1 < len(visible) else None
-            if next_kind == "upcoming":
+            if upcoming_start < window_end:
                 lines.append("─" * 24)
             continue
 
-        if kind == "upcoming" and item is not None:
-            lines.append(
-                f'<span style="color:{_ACCENT_COLOR}">{track_number}.</span> '
-                f"{format_track_line(item.track)}"
-            )
+        lines.append(
+            f'<span style="color:{_ACCENT_COLOR}">{track_number}.</span> '
+            f"{format_track_line(upcoming[position - upcoming_start].track)}"
+        )
 
     if window_end < total:
         remaining = total - window_end
@@ -304,11 +319,12 @@ def format_help(prefix: str = "m/") -> str:
     p = _e(prefix)
     lines = [
         "📖 <b>Melody — Commands</b>",
-        f'<span style="color:{_ACCENT_COLOR}">Prefix: <code>{p}</code> · one command per line</span>',
+        f'<span style="color:{_ACCENT_COLOR}">'
+        f"Prefix: <code>{p}</code> · one command per line</span>",
         "─" * 28,
         "<b>Playback</b>",
         f"<code>{p}play [opts] query</code> — search &amp; add to queue",
-        f"<code>{p}search [opts] query</code> — top search results (no playback)",
+        f"<code>{p}search [opts] query</code> — find tracks, albums, or playlists",
         f"<code>{p}current</code> — now playing &amp; progress",
         f"<code>{p}stop</code> — stop &amp; clear queue",
         f"<code>{p}pause</code> / <code>{p}resume</code>",
@@ -317,14 +333,16 @@ def format_help(prefix: str = "m/") -> str:
         f"<code>{p}volume [0-100|up|down]</code>",
         f"<code>{p}quit</code> — leave channel",
         "─" * 28,
-        "<b>Search options</b> <span style=\"color:{0}\">(play / search)</span>".format(_ACCENT_COLOR),
+        f'<b>Search options</b> <span style="color:{_ACCENT_COLOR}">(play / search)</span>',
         "<code>-t</code> tracks (default) · <code>-a</code> album · <code>-p</code> playlist",
         "<code>-r</code> repeat · <code>-s</code> shuffle (play only)",
+        "<code>--page N</code> page number · "
+        "<code>--page-size N</code> results per page (search only)",
         "─" * 28,
         "<b>Examples</b>",
         f"<code>{p}play never gonna give you up</code>",
         f"<code>{p}play -a dark side of the moon</code>",
-        f"<code>{p}search -p workout</code>",
+        f"<code>{p}search -p workout --page 2 --page-size 5</code>",
         f"<code>{p}play -p workout -r -s</code>",
         f"<code>{p}volume 50</code>",
     ]

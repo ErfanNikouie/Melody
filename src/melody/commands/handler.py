@@ -18,7 +18,7 @@ from melody.commands.messages import (
     format_queued,
     format_resumed,
     format_search_failed,
-    format_search_results,
+    format_search_result_messages,
     format_searching,
     format_stopped,
     format_volume,
@@ -29,7 +29,7 @@ from melody.models import ParsedCommand, QueueItem, RepeatMode, SearchMatch
 from melody.playback.volume import parse_volume_command, resolve_volume_percent
 from melody.protocols import IChannelSession
 from melody.services.search import SearchService
-from melody.subsonic.errors import AlbumNotFoundError, PlaylistNotFoundError, SubsonicError
+from melody.subsonic.errors import SubsonicError
 
 logger = get_logger(__name__)
 
@@ -55,6 +55,8 @@ class CommandHandler:
         """Start Subsonic resolve tasks in parallel with player acquisition."""
         tasks: dict[int, SearchTask] = {}
         for index, command in enumerate(commands):
+            if command.name in ("quit", "exit"):
+                break
             if command.name == "play" and command.query:
                 tasks[index] = asyncio.create_task(
                     self._search.resolve(command.query, command.options),
@@ -80,7 +82,7 @@ class CommandHandler:
             else:
                 await session.send_message(text)
 
-        if name in ("play", "search") and not command.query:
+        if name == "play" and not command.query:
             await feedback(format_need_query())
             return False
 
@@ -96,7 +98,7 @@ class CommandHandler:
             return False
 
         if name == "search":
-            await self._handle_search(session, command, feedback)
+            await self.handle_search(command, feedback)
             return False
 
         if name == "stop":
@@ -232,25 +234,36 @@ class CommandHandler:
             (time.monotonic() - started) * 1000,
         )
 
-    async def _handle_search(
+    async def handle_search(
         self,
-        session: IChannelSession,
         command: ParsedCommand,
         feedback: NotifyCallback,
     ) -> None:
+        if command.error:
+            await feedback(command.error)
+            return
+        if not command.query:
+            await feedback(format_need_query())
+            return
+
         await feedback(format_searching())
+        page = command.options.page
         try:
-            results = await self._search.search_top(command.query or "", command.options)
+            results = await self._search.search_top(command.query, command.options)
         except SubsonicError as exc:
             logger.error("Search failed query=%r: %s", command.query, exc)
             await feedback(format_search_failed())
             return
 
         if not results:
-            await feedback(format_no_results())
+            await feedback(format_no_results(page=page))
             return
 
-        await feedback(format_search_results(results))
+        for message in format_search_result_messages(
+            results,
+            page=page or (1 if command.options.page_size is not None else None),
+        ):
+            await feedback(message)
 
     async def _resolve_match(
         self,
@@ -264,14 +277,6 @@ class CommandHandler:
                 match = await search_task
             else:
                 match = await self._search.resolve(command.query or "", command.options)
-        except AlbumNotFoundError as exc:
-            logger.warning("Album resolve failed query=%r: %s", command.query, exc)
-            await feedback(format_search_failed())
-            return None
-        except PlaylistNotFoundError as exc:
-            logger.warning("Playlist resolve failed query=%r: %s", command.query, exc)
-            await feedback(format_search_failed())
-            return None
         except SubsonicError as exc:
             logger.error("Search failed query=%r: %s", command.query, exc)
             await feedback(format_search_failed())
@@ -322,14 +327,18 @@ class CommandHandler:
 
         if match.playlist and match.playlist.tracks:
             playlist_id = match.playlist.id
-            tracks = [t for t in match.playlist.tracks if t.id]
-            items = [QueueItem(track=t, source_playlist_id=playlist_id) for t in tracks]
+            items = [
+                QueueItem(track=t, source_playlist_id=playlist_id)
+                for t in match.playlist.tracks if t.id
+            ]
             return items, {"source_playlist_id": playlist_id}
 
         if match.album and match.album.tracks:
             album_id = match.album.id
-            tracks = [t for t in match.album.tracks if t.id]
-            items = [QueueItem(track=t, source_album_id=album_id) for t in tracks]
+            items = [
+                QueueItem(track=t, source_album_id=album_id)
+                for t in match.album.tracks if t.id
+            ]
             return items, {"source_album_id": album_id}
 
         return [], {}

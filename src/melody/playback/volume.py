@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import sys
 from dataclasses import dataclass
 from typing import Literal
 
@@ -32,15 +33,13 @@ def apply_volume_pcm(pcm: bytes, volume: float) -> bytes:
     if volume <= 0.0:
         return b"\x00" * len(pcm)
 
-    samples = array.array("h")
-    samples.frombytes(pcm)
+    samples = array.array("h", pcm)
+    if sys.byteorder != "little":
+        samples.byteswap()
     for index, sample in enumerate(samples):
-        scaled = int(sample * volume)
-        if scaled > 32767:
-            scaled = 32767
-        elif scaled < -32768:
-            scaled = -32768
-        samples[index] = scaled
+        samples[index] = int(sample * volume)
+    if sys.byteorder != "little":
+        samples.byteswap()
     return samples.tobytes()
 
 

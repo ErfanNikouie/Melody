@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from melody.mumble.channel_session import ChannelSession
@@ -71,6 +73,7 @@ def test_is_player_channel_message_accepts_whispers() -> None:
         target_channel_id=None,
     )
     assert is_player_channel_message(whisper, 5)
+    assert not is_player_channel_message(whisper, 99)
 
 
 @pytest.mark.asyncio
@@ -90,6 +93,29 @@ async def test_skip_next_advances_queue_without_clearing() -> None:
     assert session.queue.current.track.id == "2"
     assert any("Track 2" in msg for msg in messages)
     assert not any("Queue finished" in msg for msg in messages)
+
+
+async def test_empty_channel_poll_does_not_reset_or_interrupt_release() -> None:
+    session = _make_test_session(join_channel=_async_true)
+    released = asyncio.Event()
+
+    async def release():
+        async def shutdown():
+            session.prepare_for_shutdown()
+            await asyncio.sleep(0)
+            released.set()
+
+        await asyncio.create_task(shutdown())
+
+    session._request_destroy = release
+    session._grace_period = 0
+    session.mark_joined()
+    session.update_human_count(0)
+    task = session._grace_task
+    session.update_human_count(0)
+    assert session._grace_task is task
+    await task
+    assert released.is_set()
 
 
 def _queue_item(suffix: str):

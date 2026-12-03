@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from functools import partial
 
 from melody.commands.handler import CommandHandler, SearchTask
 from melody.commands.messages import (
+    format_already_leaving,
     format_command_failed,
     format_joining_channel,
-    format_already_leaving,
     format_leaving_channel,
 )
 from melody.commands.parser import CommandParser
@@ -28,8 +29,8 @@ NotifyCallback = Callable[[str], Awaitable[None]]
 
 _OCCUPANCY_POLL_INTERVAL = 30.0
 _PLAYER_QUEUE_MAX = 64
-_SHUTDOWN = object()
-_READ_ONLY_COMMANDS = frozenset({"list", "current", "help"})
+_MAX_RUNNING_COMMANDS = 64
+_READ_ONLY_COMMANDS = frozenset({"list", "current", "help", "search"})
 _EXIT_COMMANDS = frozenset({"quit", "exit"})
 _LOCK_FREE_COMMANDS = _READ_ONLY_COMMANDS | _EXIT_COMMANDS
 
@@ -53,8 +54,10 @@ class MumbleOrchestrator:
             on_text=self._on_coordinator_text,
             has_player_in_channel=pool.is_ready,
         )
-        self._player_queues: dict[int, asyncio.Queue[ParsedTextMessage | object]] = {}
+        self._player_queues: dict[int, asyncio.Queue[ParsedTextMessage]] = {}
         self._player_tasks: dict[int, asyncio.Task[None]] = {}
+        self._command_tasks: set[asyncio.Task[None]] = set()
+        self._stopping = False
         self._occupancy_task: asyncio.Task[None] | None = None
         self._command_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._listener_connection_ids: dict[int, int] = {}
@@ -77,6 +80,12 @@ class MumbleOrchestrator:
         self._occupancy_task = asyncio.create_task(self._occupancy_poll_loop())
 
     async def stop(self) -> None:
+        self._stopping = True
+        if self._command_tasks:
+            tasks = tuple(self._command_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._occupancy_task is not None:
             self._occupancy_task.cancel()
             try:
@@ -100,17 +109,7 @@ class MumbleOrchestrator:
 
     async def _shutdown_player_listener(self, channel_id: int) -> None:
         task = self._player_tasks.pop(channel_id, None)
-        queue = self._player_queues.pop(channel_id, None)
-        if queue is not None:
-            try:
-                queue.put_nowait(_SHUTDOWN)
-            except asyncio.QueueFull:
-                pass
-            while not queue.empty():
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+        self._player_queues.pop(channel_id, None)
         if task is not None:
             task.cancel()
             try:
@@ -119,10 +118,20 @@ class MumbleOrchestrator:
                 pass
 
     async def _on_coordinator_text(self, message: ParsedTextMessage) -> None:
-        asyncio.create_task(
-            self._dispatch_coordinator_text(message),
-            name="coordinator-command",
-        )
+        self._dispatch_command(self._dispatch_coordinator_text(message), "coordinator-command")
+
+    def _dispatch_command(self, command: Coroutine[None, None, None], name: str) -> None:
+        if self._stopping or len(self._command_tasks) >= _MAX_RUNNING_COMMANDS:
+            command.close()
+            return
+        task = asyncio.create_task(command, name=name)
+        self._command_tasks.add(task)
+        task.add_done_callback(self._command_finished)
+
+    def _command_finished(self, task: asyncio.Task[None]) -> None:
+        self._command_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Command task %s failed", task.get_name(), exc_info=error)
 
     async def _dispatch_coordinator_text(self, message: ParsedTextMessage) -> None:
         commands = self._parser.parse_all(message.message)
@@ -142,12 +151,23 @@ class MumbleOrchestrator:
 
         notify: NotifyCallback | None = None
         if message.is_private:
-            notify = lambda text, sid=message.sender_session: self._coordinator.whisper(sid, text)
+            notify = partial(self._coordinator.whisper, message.sender_session)
+
+        if all(command.name == "search" for command in commands):
+            async def feedback(text: str) -> None:
+                await self._reply_in_channel(message, channel_id, text, notify=notify)
+
+            for command in commands:
+                await self._handler.handle_search(command, feedback)
+            return
 
         search_tasks = self._handler.start_search_tasks(commands)
 
         try:
             player, _spawned = await self._acquire_player_for_message(message, notify=notify)
+        except asyncio.CancelledError:
+            await self._cancel_search_tasks(search_tasks)
+            raise
         except Exception as exc:
             await self._cancel_search_tasks(search_tasks)
             if message.is_private:
@@ -216,25 +236,7 @@ class MumbleOrchestrator:
             (time.monotonic() - started) * 1000,
         )
         await self._ensure_player_listener(player)
-        if _created:
-            await self._wait_player_ready_for_chat(player)
         return player, _created
-
-    async def _wait_player_ready_for_chat(self, player: PlayerBot) -> None:
-        """Wait until the player can post channel chat after joining."""
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while asyncio.get_running_loop().time() < deadline:
-            if not player.connection.is_connected:
-                await asyncio.sleep(0.05)
-                continue
-            if await player.session.ensure_joined():
-                if await player.connection.is_in_channel(player.channel_id):
-                    return
-            await asyncio.sleep(0.05)
-        logger.warning(
-            "Player not ready for channel chat channel_id=%s after join",
-            player.channel_id,
-        )
 
     async def _reply_in_channel(
         self,
@@ -267,18 +269,14 @@ class MumbleOrchestrator:
     async def _player_message_loop(
         self,
         channel_id: int,
-        queue: asyncio.Queue[ParsedTextMessage | object],
+        queue: asyncio.Queue[ParsedTextMessage],
     ) -> None:
         try:
             while True:
                 message = await queue.get()
-                if message is _SHUTDOWN:
-                    break
-                if not isinstance(message, ParsedTextMessage):
-                    continue
-                asyncio.create_task(
-                    self._dispatch_player_text(channel_id, message),
-                    name=f"player-command-{channel_id}",
+                self._dispatch_command(
+                    self._handle_player_text(channel_id, message),
+                    f"player-command-{channel_id}",
                 )
         except asyncio.CancelledError:
             pass
@@ -287,15 +285,6 @@ class MumbleOrchestrator:
                 self._player_tasks.pop(channel_id, None)
             if self._player_queues.get(channel_id) is queue:
                 self._player_queues.pop(channel_id, None)
-
-    async def _dispatch_player_text(self, channel_id: int, message: ParsedTextMessage) -> None:
-        try:
-            await self._handle_player_text(channel_id, message)
-        except Exception:
-            logger.exception(
-                "Player listener failed channel_id=%s",
-                channel_id,
-            )
 
     async def _handle_player_text(self, channel_id: int, message: ParsedTextMessage) -> None:
         if not is_player_channel_message(message, channel_id):
@@ -324,6 +313,9 @@ class MumbleOrchestrator:
                     return
             else:
                 player = await self._resolve_player_for_message(message)
+        except asyncio.CancelledError:
+            await self._cancel_search_tasks(search_tasks)
+            raise
         except Exception as exc:
             await self._cancel_search_tasks(search_tasks)
             logger.warning("Failed to acquire player for channel message: %s", exc)
@@ -332,11 +324,14 @@ class MumbleOrchestrator:
 
         notify: NotifyCallback | None = None
         if message.is_private:
-            notify = lambda text, sid=message.sender_session, p=player: p.connection.whisper_user(
-                sid, text
-            )
+            async def whisper(text: str) -> None:
+                await player.connection.whisper_user(message.sender_session, text)
 
-        await self._run_commands(commands, player, message, notify=notify, search_tasks=search_tasks)
+            notify = whisper
+
+        await self._run_commands(
+            commands, player, message, notify=notify, search_tasks=search_tasks
+        )
 
     async def _run_commands(
         self,
@@ -349,20 +344,19 @@ class MumbleOrchestrator:
         spawned: bool = False,
     ) -> None:
         tasks = search_tasks or {}
-        lock = self._command_locks[player.channel_id]
         destroy = False
         channel_fallback: NotifyCallback | None = None
         if spawned:
-            channel_id = player.channel_id
-            channel_fallback = lambda text, cid=channel_id: self._coordinator.send_to_channel(
-                cid, text
-            )
+            async def send_fallback(text: str) -> None:
+                await self._coordinator.send_to_channel(player.channel_id, text)
+
+            channel_fallback = send_fallback
         needs_lock = any(command.name not in _LOCK_FREE_COMMANDS for command in commands)
         try:
             if needs_lock and tasks:
                 await self._await_search_tasks(tasks)
             if needs_lock:
-                async with lock:
+                async with self._command_locks[player.channel_id]:
                     destroy = await self._execute_commands(
                         commands,
                         player,
@@ -472,16 +466,6 @@ class MumbleOrchestrator:
         except Exception:
             logger.exception("Leaving message failed channel_id=%s", channel_id)
 
-    async def _refresh_player_occupancy(self, player: PlayerBot) -> None:
-        try:
-            count = await player.connection.count_humans_in_channel(player.channel_id)
-            player.session.update_human_count(count)
-        except Exception:
-            logger.exception(
-                "Occupancy refresh failed channel_id=%s",
-                player.channel_id,
-            )
-
     async def _ensure_player_listener(self, player: PlayerBot) -> None:
         channel_id = player.channel_id
         connection_id = id(player.connection)
@@ -494,7 +478,7 @@ class MumbleOrchestrator:
         if channel_id in self._player_queues:
             await self._shutdown_player_listener(channel_id)
 
-        queue: asyncio.Queue[ParsedTextMessage | object] = asyncio.Queue(maxsize=_PLAYER_QUEUE_MAX)
+        queue: asyncio.Queue[ParsedTextMessage] = asyncio.Queue(maxsize=_PLAYER_QUEUE_MAX)
         self._player_queues[channel_id] = queue
         self._listener_connection_ids[channel_id] = connection_id
 

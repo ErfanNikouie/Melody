@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
+from collections import deque
 from collections.abc import AsyncIterator
 
 from melody.logging import get_logger
@@ -17,6 +19,7 @@ BYTES_PER_SAMPLE = 2
 FRAME_DURATION_SEC = 0.04
 PCM_FRAME_BYTES = int(SAMPLE_RATE * FRAME_DURATION_SEC * CHANNELS * BYTES_PER_SAMPLE)
 _MAX_STDERR_LINES = 50
+_SUBSONIC_AUTH_RE = re.compile(r"""([?&])(?:u|t|s)=[^&\s"'<>]+""")
 
 
 def find_ffmpeg() -> str:
@@ -32,8 +35,7 @@ class FFmpegTranscoder:
     def __init__(self) -> None:
         self._process: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
-        self._stderr_lines: list[str] = []
-        self._terminated = False
+        self._stderr_lines: deque[str] = deque(maxlen=_MAX_STDERR_LINES)
         self._released_to_drain = False
 
     @property
@@ -78,6 +80,7 @@ class FFmpegTranscoder:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=2 * PCM_FRAME_BYTES,
         )
         self._stderr_task = asyncio.create_task(self._collect_stderr())
 
@@ -99,7 +102,7 @@ class FFmpegTranscoder:
             "warning",
             "-nostdin",
             "-fflags",
-            "nobuffer+discardcorrupt",
+            "discardcorrupt",
             "-flags",
             "low_delay",
             "-reconnect",
@@ -112,8 +115,13 @@ class FFmpegTranscoder:
             probesize,
             "-analyzeduration",
             analyzeduration,
+            "-threads",
+            "1",
             "-i",
             url,
+            "-vn",
+            "-sn",
+            "-dn",
             "-f",
             "s16le",
             "-acodec",
@@ -129,21 +137,24 @@ class FFmpegTranscoder:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=2 * PCM_FRAME_BYTES,
         )
         self._stderr_task = asyncio.create_task(self._collect_stderr())
 
     async def _collect_stderr(self) -> None:
         if self._process is None or self._process.stderr is None:
             return
+        stderr = self._process.stderr
         while True:
-            line = await self._process.stderr.readline()
+            try:
+                line = await stderr.readline()
+            except ValueError:
+                continue  # Ignore diagnostic lines longer than the pipe read limit.
             if not line:
                 break
             text = line.decode(errors="replace").strip()
             if text:
-                self._stderr_lines.append(text)
-                if len(self._stderr_lines) > _MAX_STDERR_LINES:
-                    del self._stderr_lines[:-_MAX_STDERR_LINES]
+                self._stderr_lines.append(_SUBSONIC_AUTH_RE.sub(r"\1[redacted]", text))
 
     async def write(self, data: bytes) -> None:
         if self._process is None or self._process.stdin is None:
@@ -169,12 +180,12 @@ class FFmpegTranscoder:
             return
         stdout = self._process.stdout
         while True:
-            frame = await stdout.read(PCM_FRAME_BYTES)
-            if not frame:
-                break
-            if len(frame) < PCM_FRAME_BYTES:
-                frame = frame + b"\x00" * (PCM_FRAME_BYTES - len(frame))
-            yield frame
+            try:
+                yield await stdout.readexactly(PCM_FRAME_BYTES)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    yield exc.partial.ljust(PCM_FRAME_BYTES, b"\x00")
+                return
 
     async def wait(self) -> int:
         if self._process is None:
@@ -184,25 +195,25 @@ class FFmpegTranscoder:
         return await self._process.wait()
 
     def stderr_summary(self) -> str:
-        return "; ".join(self._stderr_lines[-5:])
+        return "; ".join(list(self._stderr_lines)[-5:])
 
     def kill_sync(self) -> None:
         """Force-kill FFmpeg and close pipes so readers unblock immediately."""
         proc = self._process
         if proc is None:
             return
-        for stream in (proc.stdout, proc.stderr, proc.stdin):
-            if stream is not None:
-                try:
-                    stream.close()
-                except (AttributeError, OSError):
-                    pass
         if proc.returncode is None:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
-        self._terminated = True
+        if proc.stdin is not None:
+            proc.stdin.close()
+        for reader in (proc.stdout, proc.stderr):
+            # StreamReader has no close method. Close its pipe even when reads are paused.
+            transport = getattr(reader, "_transport", None)
+            if transport is not None:
+                transport.close()
         if self._stderr_task is not None and not self._stderr_task.done():
             self._stderr_task.cancel()
 
@@ -236,18 +247,18 @@ class FFmpegTranscoder:
             await self._release_stderr_task()
             self._process = None
             return code
-        if proc.stdout is not None:
-            try:
-                proc.stdout.feed_eof()
-            except (AttributeError, OSError):
-                pass
-        if proc.returncode is None:
+        stdout_transport = getattr(proc.stdout, "_transport", None)
+        if stdout_transport is not None:
+            stdout_transport.close()
+        try:
             proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except TimeoutError:
+            self.kill_sync()
+            await proc.wait()
         await self._release_stderr_task()
         code = proc.returncode if proc.returncode is not None else -1
         self._process = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from html import unescape
 
-from melody.models import CommandOptions, ParsedCommand
+from melody.models import MAX_SEARCH_PAGE, MAX_SEARCH_PAGE_SIZE, CommandOptions, ParsedCommand
 
 KNOWN_COMMANDS = frozenset(
     {
@@ -39,13 +39,19 @@ OPTION_MAP: dict[str, str] = {
 }
 
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_PAGE_OPTIONS = {
+    "--page": ("page", MAX_SEARCH_PAGE),
+    "--page-size": ("page_size", MAX_SEARCH_PAGE_SIZE),
+}
 
 
 class CommandParser:
     """Parse prefixed chat commands into structured commands."""
 
     def __init__(self, prefixes: list[str]) -> None:
-        self._prefixes = sorted(prefixes, key=len, reverse=True)
+        self._prefixes = [
+            (prefix.lower(), len(prefix)) for prefix in sorted(prefixes, key=len, reverse=True)
+        ]
 
     def parse(self, message: str) -> ParsedCommand | None:
         """Return ParsedCommand if message is a bot command, else None."""
@@ -53,79 +59,76 @@ class CommandParser:
         if not text:
             return None
 
-        prefix = self._match_prefix(text)
-        if prefix is None:
+        prefix_length = self._match_prefix(text)
+        if prefix_length is None:
             return None
 
-        remainder = text[len(prefix) :].strip()
-        if not remainder:
-            return None
-
-        tokens = remainder.split()
-        command_name = tokens[0].lower()
-        if command_name not in KNOWN_COMMANDS:
-            return None
-
-        option_tokens = tokens[1:]
-        options, query_tokens = self._extract_options(option_tokens)
-        query = " ".join(query_tokens).strip() or None
-
-        return ParsedCommand(name=command_name, options=options, query=query)
+        return self._parse_command_line(text[prefix_length:])
 
     def parse_all(self, message: str) -> list[ParsedCommand]:
         """Parse each non-empty line as a separate command."""
         commands: list[ParsedCommand] = []
         for line in _split_message_lines(message):
             command = self.parse(line)
-            if command is None:
-                command = self._parse_bare_command_line(line)
+            if command is None and commands:
+                command = self._parse_command_line(line)
             if command is not None:
                 commands.append(command)
         return commands
 
-    def _parse_bare_command_line(self, line: str) -> ParsedCommand | None:
-        """Parse lines like ``volume 50`` when sent without a prefix on the next line."""
+    def _parse_command_line(self, line: str) -> ParsedCommand | None:
         tokens = line.split()
         if not tokens:
             return None
         command_name = tokens[0].lower()
         if command_name not in KNOWN_COMMANDS:
             return None
-        options, query_tokens = self._extract_options(tokens[1:])
-        query = " ".join(query_tokens).strip() or None
+        try:
+            options, query = self._extract_options(tokens[1:], search=command_name == "search")
+        except ValueError as exc:
+            return ParsedCommand(name=command_name, options=CommandOptions(), error=str(exc))
         return ParsedCommand(name=command_name, options=options, query=query)
 
-    def _match_prefix(self, text: str) -> str | None:
+    def _match_prefix(self, text: str) -> int | None:
         lower = text.lower()
-        for prefix in self._prefixes:
-            if lower.startswith(prefix.lower()):
-                return text[: len(prefix)]
+        for prefix, length in self._prefixes:
+            if lower.startswith(prefix):
+                return length
         return None
 
-    def _extract_options(self, tokens: list[str]) -> tuple[CommandOptions, list[str]]:
-        flags = {
-            "track": False,
-            "playlist": False,
-            "album": False,
-            "repeat": False,
-            "shuffle": False,
-        }
+    def _extract_options(
+        self, tokens: list[str], *, search: bool
+    ) -> tuple[CommandOptions, str | None]:
+        options: dict[str, bool | int] = {}
         query_tokens: list[str] = []
 
-        for token in tokens:
-            key = OPTION_MAP.get(token.lower())
+        remaining = iter(tokens)
+        for token in remaining:
+            option = token.lower()
+            key = OPTION_MAP.get(option)
+            flag, equals, attached = option.partition("=")
             if key:
-                flags[key] = True
+                options[key] = True
+            elif search and flag in _PAGE_OPTIONS:
+                key, maximum = _PAGE_OPTIONS[flag]
+                value = attached if equals else next(remaining, "")
+                if key in options:
+                    raise ValueError(f"{flag} can only be used once.")
+                if not value.isdecimal() or len(value) > len(str(maximum)):
+                    raise ValueError(f"{flag} requires a whole number from 1 to {maximum}.")
+                number = int(value)
+                if not 1 <= number <= maximum:
+                    raise ValueError(f"{flag} requires a whole number from 1 to {maximum}.")
+                options[key] = number
             else:
                 query_tokens.append(token)
 
-        return CommandOptions(**flags), query_tokens
+        return CommandOptions(**options), " ".join(query_tokens) or None
 
 
 def _split_message_lines(message: str) -> list[str]:
     """Split a Mumble message into logical lines (plain, HTML, or CRLF)."""
-    text = unescape(message)
-    text = _BR_RE.sub("\n", text)
+    text = _BR_RE.sub("\n", message)
     for separator in ("\r\n", "\r", "\u2028", "\u2029"):
         text = text.replace(separator, "\n")
-    return [line.strip() for line in text.split("\n") if line.strip()]
+    return [unescape(line).strip() for line in text.split("\n") if line.strip()]

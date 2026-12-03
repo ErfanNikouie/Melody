@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from collections import deque
 
-from melody.models import QueueItem, RepeatMode, Track
+from melody.models import QueueItem, RepeatMode
 
 # Cap history so long sessions do not retain every played track forever.
 MAX_QUEUE_HISTORY = 200
@@ -36,6 +36,10 @@ class QueueManager:
     @property
     def history(self) -> tuple[QueueItem, ...]:
         return tuple(self._history)
+
+    @property
+    def has_history(self) -> bool:
+        return bool(self._history)
 
     @property
     def repeat_mode(self) -> RepeatMode:
@@ -109,9 +113,8 @@ class QueueManager:
         source_album_id: str | None = None,
     ) -> QueueItem | None:
         """Add items to queue. Start playback if idle."""
-        if source_playlist_id:
+        if source_album_id or source_playlist_id:
             self._source_playlist_id = source_playlist_id
-        if source_album_id:
             self._source_album_id = source_album_id
 
         if not items:
@@ -120,11 +123,8 @@ class QueueManager:
         if self._current is None:
             self._current = items[0]
             self._extend_upcoming(items[1:])
-            if self._shuffle_enabled:
-                self._shuffle_upcoming()
-            return self._current
-
-        self._extend_upcoming(items)
+        else:
+            self._extend_upcoming(items)
         if self._shuffle_enabled:
             self._shuffle_upcoming()
         return self._current
@@ -167,10 +167,6 @@ class QueueManager:
             self._current = self._history[-1]
             return self._current
 
-        if self._repeat_mode == RepeatMode.ALL:
-            self._current = None
-            return None
-
         self._current = None
         return None
 
@@ -181,27 +177,25 @@ class QueueManager:
 
         if self._current is not None:
             self._upcoming.appendleft(self._current)
+            if len(self._upcoming) > self._upcoming_capacity():
+                self._upcoming.pop()
 
         self._current = self._history.pop()
         return self._current
 
-    def on_track_finished(self) -> QueueItem | None:
+    def on_track_finished(self, *, allow_repeat: bool = True) -> QueueItem | None:
         """Called when current track finishes naturally."""
         finished = self._current
         if finished is not None:
             self._history.append(finished)
 
-        if self._repeat_mode == RepeatMode.TRACK and finished is not None:
+        if allow_repeat and self._repeat_mode == RepeatMode.TRACK and finished is not None:
             self._current = finished
             return self._current
 
         if self._upcoming:
             self._current = self._upcoming.popleft()
             return self._current
-
-        if self._repeat_mode == RepeatMode.ALL:
-            self._current = None
-            return None
 
         self._current = None
         return None

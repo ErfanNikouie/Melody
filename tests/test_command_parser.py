@@ -147,3 +147,26 @@ def test_current_command(parser: CommandParser) -> None:
     cmd = parser.parse("m/current")
     assert cmd is not None
     assert cmd.name == "current"
+
+
+def test_pagination_applies_only_to_search(parser: CommandParser) -> None:
+    search, play = parser.parse_all("m/search --PAGE=2 -p workout --page-size 5\nplay --page 3")
+    assert search.options == CommandOptions(playlist=True, page=2, page_size=5)
+    assert search.query == "workout"
+    assert play.options == CommandOptions()
+    assert play.query == "--page 3"
+
+
+@pytest.mark.parametrize(
+    "flag", ["--page", "--page -1", "--page=invalid", "--page-size=51", "--page 2 --page=3"]
+)
+def test_invalid_pagination_is_reported_as_a_command_error(parser: CommandParser, flag: str) -> None:
+    command = parser.parse(f"m/search workout {flag}")
+    assert command is not None
+    assert command.error
+
+
+def test_bare_chat_is_ignored_and_escaped_markup_stays_in_query(parser: CommandParser) -> None:
+    assert parser.parse_all("stop") == []
+    commands = parser.parse_all("m/search hello &lt;br&gt; stop")
+    assert [command.query for command in commands] == ["hello <br> stop"]

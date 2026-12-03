@@ -144,7 +144,7 @@ def _channel_name(mumble: Any, channel_id: int) -> str:
 def is_player_channel_message(message: ParsedTextMessage, channel_id: int) -> bool:
     """True if the MelodyPlayer in channel_id should handle this text."""
     if message.is_private:
-        return True
+        return message.sender_channel_id == channel_id
     if message.target_channel_id == channel_id:
         return True
     return message.sender_channel_id == channel_id

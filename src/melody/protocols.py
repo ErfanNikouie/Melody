@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
-from melody.models import Album, PlaybackStatus, Playlist, Track
+from melody.models import SEARCH_BATCH_SIZE, Album, PlaybackStatus, Playlist, Track
 
 if TYPE_CHECKING:
     from melody.playback.queue import QueueManager
@@ -14,11 +14,17 @@ if TYPE_CHECKING:
 class ISubsonicClient(Protocol):
     """Backend-agnostic Subsonic API client."""
 
-    async def search_tracks(self, query: str, limit: int = 20) -> list[Track]: ...
+    async def search_tracks(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Track]: ...
 
-    async def search_albums(self, query: str, limit: int = 20) -> list[Album]: ...
+    async def search_albums(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Album]: ...
 
-    async def search_playlists(self, query: str, limit: int = 20) -> list[Playlist]: ...
+    async def search_playlists(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Playlist]: ...
 
     async def get_album(self, album_id: str) -> Album: ...
 

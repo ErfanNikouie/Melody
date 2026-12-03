@@ -61,6 +61,7 @@ class PlayerPool:
         self._on_player_created: PlayerCreatedCallback | None = None
         self._lock = asyncio.Lock()
         self._active: dict[int, PlayerBot] = {}
+        self._starting: dict[int, asyncio.Task[None]] = {}
         self._free_slots: list[int] = list(range(1, settings.player_pool_size + 1))
         self._slot_by_channel: dict[int, int] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -86,12 +87,16 @@ class PlayerPool:
     def is_releasing(self, channel_id: int) -> bool:
         return channel_id in self._releasing
 
-    async def wait_until_released(self, channel_id: int, timeout: float = _RELEASE_WAIT_TIMEOUT) -> None:
+    async def wait_until_released(
+        self, channel_id: int, timeout: float = _RELEASE_WAIT_TIMEOUT
+    ) -> None:
         """Wait for an in-flight player release before spawning a replacement."""
         deadline = asyncio.get_running_loop().time() + timeout
         while channel_id in self._releasing:
             if asyncio.get_running_loop().time() >= deadline:
-                raise RuntimeError("MelodyPlayer is still leaving this channel — try again in a moment")
+                raise RuntimeError(
+                    "MelodyPlayer is still leaving this channel — try again in a moment"
+                )
             await asyncio.sleep(0.05)
 
     def is_ready(self, channel_id: int) -> bool:
@@ -103,10 +108,17 @@ class PlayerPool:
 
     async def refresh_occupancy(self, channel_id: int) -> None:
         player = self._active.get(channel_id)
-        if player is None:
+        if player is None or not player.connection.is_connected:
             return
-        count = await player.connection.count_humans_in_channel(player.channel_id)
-        player.session.update_human_count(count)
+        try:
+            count = await player.connection.count_humans_in_channel(
+                channel_id, ignore_username=self._settings.mumble_username
+            )
+        except Exception:
+            logger.exception("Occupancy refresh failed channel_id=%s", channel_id)
+            return
+        if self._active.get(channel_id) is player and player.connection.is_connected:
+            player.session.update_human_count(count)
 
     async def refresh_all_occupancy(self) -> None:
         async with self._lock:
@@ -115,16 +127,15 @@ class PlayerPool:
             await self.refresh_occupancy(channel_id)
 
     async def acquire(self, channel_id: int, channel_name: str) -> tuple[PlayerBot, bool]:
-        created = False
+        if self._loop is None:
+            raise RuntimeError("PlayerPool loop not set")
+
         async with self._lock:
             if channel_id in self._releasing:
                 raise RuntimeError("MelodyPlayer is leaving this channel — try again in a moment")
-            existing = self._active.get(channel_id)
-            if existing is not None:
-                player = existing
-            else:
-                created = True
-                player = None
+            player = self._active.get(channel_id)
+            created = player is None
+            if player is None:
                 username, password = self._resolve_credentials(channel_id, channel_name)
                 connection = MumbleConnection(
                     self._settings.mumble_host,
@@ -161,7 +172,7 @@ class PlayerPool:
                     join_channel=lambda cid=channel_id: connection.join_channel(cid),
                     is_in_channel=lambda cid=channel_id: connection.is_in_channel(cid),
                     leave_channel=_noop_leave,
-                    send_message=lambda msg, cid=channel_id: connection.send_channel_message(cid, msg),
+                    send_message=lambda msg: connection.send_channel_message(channel_id, msg),
                     on_shutdown=release_this,
                 )
 
@@ -169,17 +180,22 @@ class PlayerPool:
                 self._active[channel_id] = player
                 if self._on_player_created is not None:
                     self._on_player_created(player)
+                self._starting[channel_id] = asyncio.create_task(
+                    self._start_player(player, self._loop), name=f"player-start-{channel_id}"
+                )
+            startup = self._starting.get(channel_id)
 
-        if self._loop is None:
-            raise RuntimeError("PlayerPool loop not set")
+        if startup is not None:
+            await asyncio.shield(startup)
+        elif not player.connection.is_connected:
+            await player.session.ensure_joined()
+        return player, created
 
-        if existing is not None:
-            if not existing.connection.is_connected:
-                await existing.session.ensure_joined()
-            return existing, False
-
+    async def _start_player(self, player: PlayerBot, loop: asyncio.AbstractEventLoop) -> None:
+        channel_id = player.channel_id
+        channel_name = player.channel_name
         try:
-            await player.start(self._loop)
+            await player.start(loop)
             if not await player.session.ensure_joined():
                 raise RuntimeError(f"MelodyPlayer failed to join channel {channel_name}")
         except Exception:
@@ -190,6 +206,9 @@ class PlayerPool:
             )
             await self._rollback_failed_acquire(channel_id, player)
             raise
+        finally:
+            if self._starting.get(channel_id) is asyncio.current_task():
+                self._starting.pop(channel_id)
         logger.info(
             "Player assigned user=%s channel_id=%s channel_name=%s active=%s",
             player.connection.username,
@@ -198,7 +217,6 @@ class PlayerPool:
             len(self._active),
         )
         await self.refresh_occupancy(channel_id)
-        return player, True
 
     async def release(self, channel_id: int) -> None:
         async with self._lock:
@@ -208,9 +226,12 @@ class PlayerPool:
             if player is None:
                 return
             self._releasing.add(channel_id)
-            self._return_slot(channel_id)
+            startup = self._starting.pop(channel_id, None)
 
         try:
+            if startup is not None:
+                startup.cancel()
+                await asyncio.gather(startup, return_exceptions=True)
             try:
                 await asyncio.wait_for(
                     self._disconnect_player(player, channel_id),
@@ -225,14 +246,14 @@ class PlayerPool:
             logger.info("Player released channel_id=%s active=%s", channel_id, len(self._active))
         finally:
             async with self._lock:
+                self._return_slot(channel_id)
                 self._releasing.discard(channel_id)
 
     async def _disconnect_player(self, player: PlayerBot, channel_id: int) -> None:
         player.connection.set_text_handler(None)
         player.connection.prepare_disconnect()
         player.session.cancel_playback_tasks()
-        if not player.session._shutting_down:  # noqa: SLF001
-            player.session.begin_stop(clear_all=True)
+        player.session.prepare_for_shutdown()
         self._cancel_occupancy_timer(channel_id)
         if self._on_release:
             await self._on_release(channel_id)
@@ -246,6 +267,7 @@ class PlayerPool:
         player.connection.set_text_handler(None)
         player.connection.prepare_disconnect()
         player.session.cancel_playback_tasks()
+        player.session.prepare_for_shutdown()
         try:
             await player.connection.fast_stop()
         except Exception:
@@ -291,19 +313,25 @@ class PlayerPool:
 
     async def _rollback_failed_acquire(self, channel_id: int, player: PlayerBot) -> None:
         async with self._lock:
-            if self._active.get(channel_id) is player:
-                self._active.pop(channel_id, None)
-            self._return_slot(channel_id)
-
-        player.connection.set_text_handler(None)
-        self._cancel_occupancy_timer(channel_id)
-        if self._on_release:
-            await self._on_release(channel_id)
+            if self._active.get(channel_id) is not player:
+                return
+            self._active.pop(channel_id)
+            self._releasing.add(channel_id)
 
         try:
-            await player.stop()
+            player.connection.set_text_handler(None)
+            self._cancel_occupancy_timer(channel_id)
+            try:
+                if self._on_release:
+                    await self._on_release(channel_id)
+            finally:
+                await player.stop()
         except Exception:
-            logger.exception("Failed cleaning up player after startup error channel_id=%s", channel_id)
+            logger.exception("Failed cleaning up player startup channel_id=%s", channel_id)
+        finally:
+            async with self._lock:
+                self._return_slot(channel_id)
+                self._releasing.discard(channel_id)
 
     def _return_slot(self, channel_id: int) -> None:
         if self._settings.player_mode_enum != PlayerMode.POOL:

@@ -186,6 +186,7 @@ pytest
 | `PCM_PREBUFFER_BATCH_SIZE` | No | `1` | PCM frames per send during prebuffer |
 | `SEARCH_RELEVANCE_PERCENT` | No | `85` | Weight for title/artist match (0–100) |
 | `SEARCH_POPULARITY_PERCENT` | No | `15` | Weight for play count / rating (0–100) |
+| `SEARCH_RESULTS_LIMIT` | No | `10` | Default results per search page, capped at 50 |
 | `LOG_LEVEL` | No | `INFO` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 `SEARCH_RELEVANCE_PERCENT` and `SEARCH_POPULARITY_PERCENT` **must sum to 100**.
@@ -199,7 +200,7 @@ Commands use a configured prefix:
 | Command | Description |
 |---------|-------------|
 | `play [options] [query]` | Search and add to queue; starts playback if idle |
-| `search [options] [query]` | Show top search results without playing |
+| `search [options] [query]` | Show a page of search results without starting playback |
 | `stop` | Stop playback, clear queue and history |
 | `pause` | Pause playback |
 | `resume` | Resume playback |
@@ -220,8 +221,16 @@ Commands use a configured prefix:
 | `-a`, `--album` | Search albums and queue every track from the best match |
 | `-r`, `--repeat` | Enable repeat (track, playlist, or album; `play` only) |
 | `-s`, `--shuffle` | Shuffle upcoming queue (`play` only) |
+| `--page N` | Show page N, starting at 1 (`search` only) |
+| `--page-size N` | Show 1–50 results per page (`search` only) |
 
 Options may appear before or after the query.
+
+Search defaults to page 1 and uses `SEARCH_RESULTS_LIMIT` when you omit `--page-size`.
+Repeat the query with the same page size and a higher page number to continue.
+Melody ranks batches of 20 backend matches in place, so changing page size keeps the same result order
+as long as the backend returns the same matches in the same order. Track and album pagination
+requires the backend to honor offsets in `search3`.
 
 Melody uses **HTML formatting** in chat replies (colors, bold, emoji). Your Mumble server must allow HTML messages (Murmur `allowhtml=true`, enabled by default).
 
@@ -264,6 +273,7 @@ Volume applies to the channel's player immediately and persists for that session
 ```
 m/play never gonna give you up
 m/search -p workout
+m/search -a live sessions --page 2 --page-size 5
 m/play -a dark side of the moon
 /play -t queen bohemian rhapsody
 m/play -r -s rock classics

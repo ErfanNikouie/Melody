@@ -7,10 +7,10 @@ from collections.abc import Awaitable, Callable
 
 from melody.commands.messages import format_no_previous, format_now_playing, format_queue_end
 from melody.logging import get_logger
-from melody.models import PlaybackStatus, Track
+from melody.models import PlaybackState, PlaybackStatus, Track
 from melody.playback.engine import PlaybackEngine
 from melody.playback.queue import QueueManager
-from melody.playback.volume import DEFAULT_VOLUME_PERCENT, apply_volume_pcm, clamp_volume_percent
+from melody.playback.volume import DEFAULT_VOLUME_PERCENT
 from melody.protocols import ISubsonicClient
 
 logger = get_logger(__name__)
@@ -65,7 +65,6 @@ class ChannelSession:
         self._request_destroy = on_shutdown
         self._wait_for_audio_encoder = wait_for_audio_encoder
         self._clear_send_audio = clear_send_audio
-        self._human_count = 0
         self._grace_task: asyncio.Task[None] | None = None
         self._joined = False
         self._stop_drain_task: asyncio.Task[None] | None = None
@@ -124,16 +123,11 @@ class ChannelSession:
         return False
 
     async def ensure_joined(self) -> bool:
-        if self._joined and self._is_in_channel is not None and await self._is_in_channel():
-            self._cancel_grace_timer()
-            return True
         if self._is_in_channel is not None and await self._is_in_channel():
             self._joined = True
-            self._cancel_grace_timer()
             return True
         if await self._join_channel():
             self._joined = True
-            self._cancel_grace_timer()
             return True
         else:
             logger.error(
@@ -146,12 +140,15 @@ class ChannelSession:
     def mark_joined(self) -> None:
         """Mark session as joined without moving (only when join already verified)."""
         self._joined = True
-        self._cancel_grace_timer()
 
     async def start_playback(self, *, announce: bool = True) -> None:
-        await self.ensure_joined()
+        if not await self.ensure_joined():
+            return
+        if self._clear_audio_task is not None:
+            await asyncio.shield(self._clear_audio_task)
         if not await self._wait_for_audio_encoder():
             logger.error("Mumble Opus encoder not ready channel_id=%s", self.channel_id)
+            return
         await self.engine.play_current(announce=announce)
 
     def schedule_playback(self, *, announce: bool = True) -> None:
@@ -171,8 +168,6 @@ class ChannelSession:
             return
         self._shutting_down = True
         self._cancel_grace_timer()
-        if self._playback_start_task is not None and not self._playback_start_task.done():
-            self._playback_start_task.cancel()
         self.begin_stop(clear_all=True)
 
     async def _run_scheduled_playback(self, *, announce: bool = True) -> None:
@@ -185,6 +180,8 @@ class ChannelSession:
 
     def begin_stop(self, *, clear_all: bool = False) -> None:
         """Stop playback immediately without waiting for FFmpeg teardown."""
+        if self._playback_start_task is not None and not self._playback_start_task.done():
+            self._playback_start_task.cancel()
         self.engine.stop()
         if clear_all:
             self.queue.clear_all()
@@ -248,10 +245,11 @@ class ChannelSession:
     async def finish_stop(self) -> None:
         """Wait for FFmpeg and clear any unsent Mumble audio."""
         try:
+            if self._clear_audio_task is not None:
+                await asyncio.shield(self._clear_audio_task)
             pending = self.engine.pending_drain_count
             timeout = min(5.0, max(1.5, pending * 0.75))
             await self.engine.wait_stopped(timeout=timeout)
-            await self._clear_send_audio_safe()
         except Exception:
             logger.exception("Playback teardown failed channel_id=%s", self.channel_id)
         finally:
@@ -270,11 +268,13 @@ class ChannelSession:
         await self.engine.wait_stopped(timeout=2.0)
 
     def pause(self) -> None:
-        self.engine.pause()
+        if self.queue.current is not None:
+            self.engine.pause()
 
     async def resume(self) -> None:
         self.engine.resume()
-        if self.queue.current and self.engine.state.value in ("idle", "paused"):
+        starting = self._playback_start_task is not None and not self._playback_start_task.done()
+        if not starting and self.queue.current and self.engine.state == PlaybackState.IDLE:
             self.schedule_playback(announce=False)
 
     async def skip_next(self, *, notify: Callable[[str], Awaitable[None]] | None = None) -> None:
@@ -284,10 +284,15 @@ class ChannelSession:
         if nxt:
             await self._command_reply(notify, format_now_playing(nxt.track))
             self.schedule_playback(announce=False)
+        elif self.queue.needs_repeat_refill:
+            self.schedule_playback()
         else:
             await self._command_reply(notify, format_queue_end())
 
     async def skip_back(self, *, notify: Callable[[str], Awaitable[None]] | None = None) -> None:
+        if not self.queue.has_history:
+            await self._command_reply(notify, format_no_previous())
+            return
         self.begin_stop()
         self.schedule_stop_drain()
         prev = self.queue.go_back()
@@ -319,15 +324,12 @@ class ChannelSession:
         return self.engine.playback_status
 
     def update_human_count(self, count: int) -> None:
-        self._human_count = count
+        if self._shutting_down:
+            return
         if count > 0:
             self._cancel_grace_timer()
-        elif self._joined:
-            self._start_grace_timer()
-
-    def _start_grace_timer(self) -> None:
-        self._cancel_grace_timer()
-        self._grace_task = asyncio.create_task(self._grace_disconnect())
+        elif self._joined and self._grace_task is None:
+            self._grace_task = asyncio.create_task(self._grace_disconnect())
 
     def _cancel_grace_timer(self) -> None:
         if self._grace_task and not self._grace_task.done():
@@ -337,6 +339,7 @@ class ChannelSession:
     async def _grace_disconnect(self) -> None:
         try:
             await asyncio.sleep(self._grace_period)
+            self._grace_task = None
             logger.info(
                 "Grace period expired channel_id=%s channel_name=%s",
                 self.channel_id,

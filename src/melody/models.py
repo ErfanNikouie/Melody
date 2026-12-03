@@ -48,6 +48,11 @@ class SearchMode(str, Enum):
     ALBUM = "album"
 
 
+SEARCH_BATCH_SIZE = 20
+MAX_SEARCH_PAGE_SIZE = 50
+MAX_SEARCH_PAGE = 1_000_000
+
+
 @dataclass(frozen=True, slots=True)
 class SearchWeights:
     """How relevance and popularity combine when ranking search results (sum to 100)."""
@@ -136,9 +141,9 @@ class SearchMatch:
         if self.track:
             return 1
         if self.playlist:
-            return self.playlist.track_count
+            return self.playlist.track_count or self.playlist.song_count
         if self.album:
-            return self.album.track_count
+            return self.album.track_count or self.album.song_count
         return 0
 
 
@@ -149,6 +154,16 @@ class CommandOptions:
     album: bool = False
     repeat: bool = False
     shuffle: bool = False
+    page: int | None = None
+    page_size: int | None = None
+
+    @property
+    def search_mode(self) -> SearchMode:
+        if self.album:
+            return SearchMode.ALBUM
+        if self.playlist:
+            return SearchMode.PLAYLIST
+        return SearchMode.TRACK
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,3 +171,4 @@ class ParsedCommand:
     name: str
     options: CommandOptions
     query: str | None = None
+    error: str | None = None

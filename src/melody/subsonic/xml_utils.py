@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from itertools import islice
 
 from melody.models import Album, Playlist, Track
 from melody.subsonic.errors import SubsonicError
@@ -18,10 +20,12 @@ def _find(parent: ET.Element, tag: str) -> ET.Element | None:
 
 
 def _findall(parent: ET.Element, tag: str) -> list[ET.Element]:
-    items = parent.findall(tag)
-    if items:
-        return items
-    return parent.findall(f"{_NS}{tag}")
+    return list(_iter_children(parent, tag))
+
+
+def _iter_children(parent: ET.Element, tag: str) -> Iterator[ET.Element]:
+    qualified_tag = f"{_NS}{tag}"
+    return (child for child in parent if child.tag == tag or child.tag == qualified_tag)
 
 
 def _text(element: ET.Element | None, tag: str, default: str = "") -> str:
@@ -42,19 +46,7 @@ def _field(element: ET.Element, name: str, default: str = "") -> str:
 
 
 def _int_field(element: ET.Element, name: str, default: int = 0) -> int:
-    value = element.get(name)
-    if value is not None:
-        try:
-            return int(value)
-        except ValueError:
-            return default
-    return _int(element, name, default)
-
-
-def _int(element: ET.Element | None, tag: str, default: int = 0) -> int:
-    value = _text(element, tag)
-    if not value:
-        return default
+    value = _field(element, name)
     try:
         return int(value)
     except ValueError:
@@ -135,21 +127,22 @@ def search_result3_child_counts(result: ET.Element) -> dict[str, int]:
     return counts
 
 
-def parse_search_tracks(result: ET.Element) -> list[Track]:
+def parse_search_tracks(result: ET.Element, *, limit: int | None = None) -> list[Track]:
     """Parse track hits from a searchResult3 element (song and entry children)."""
-    tracks: list[Track] = []
-    seen_ids: set[str] = set()
-    for tag in ("song", "entry"):
-        for element in _findall(result, tag):
-            track = parse_track(element)
-            if track.id and track.id not in seen_ids:
-                seen_ids.add(track.id)
-                tracks.append(track)
-    return tracks
+    def unique_tracks() -> Iterator[Track]:
+        seen_ids: set[str] = set()
+        for tag in ("song", "entry"):
+            for element in _iter_children(result, tag):
+                track_id = _field(element, "id")
+                if track_id and track_id not in seen_ids:
+                    seen_ids.add(track_id)
+                    yield parse_track(element)
+
+    return list(islice(unique_tracks(), limit))
 
 
-def parse_search_albums(result: ET.Element) -> list[Album]:
-    return [parse_album_meta(element) for element in _findall(result, "album")]
+def parse_search_albums(result: ET.Element, *, limit: int | None = None) -> list[Album]:
+    return [parse_album_meta(el) for el in islice(_iter_children(result, "album"), limit)]
 
 
 def check_response_status(root: ET.Element) -> None:

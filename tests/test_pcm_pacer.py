@@ -41,3 +41,4 @@ def test_low_buffer_skips_delay() -> None:
 
     buffer["sec"] = 0.01
     assert pacer.delay_before_next_frame(loop) == 0.0
+    assert pacer.delay_before_next_frame(loop) > 0.0

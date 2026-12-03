@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     ffmpeg_analyzeduration: str = Field(default="500k", alias="FFMPEG_ANALYZEDURATION")
     pcm_target_buffer_ms: int = Field(default=80, alias="PCM_TARGET_BUFFER_MS")
     pcm_max_prebuffer_frames: int = Field(default=6, alias="PCM_MAX_PREBUFFER_FRAMES")
-    pcm_prebuffer_batch_size: int = Field(default=8, alias="PCM_PREBUFFER_BATCH_SIZE")
+    pcm_prebuffer_batch_size: int = Field(default=1, alias="PCM_PREBUFFER_BATCH_SIZE")
 
     # Search ranking (must sum to 100)
     search_relevance_percent: int = Field(default=85, alias="SEARCH_RELEVANCE_PERCENT")
@@ -56,7 +56,9 @@ class Settings(BaseSettings):
     player_pool_size: int = Field(default=5, alias="PLAYER_POOL_SIZE")
     player_username_prefix: str = Field(default="MelodyPlayer", alias="PLAYER_USERNAME_PREFIX")
     player_password: str = Field(default="", alias="PLAYER_PASSWORD")
-    coordinator_accept_root_messages: bool = Field(default=True, alias="COORDINATOR_ACCEPT_ROOT_MESSAGES")
+    coordinator_accept_root_messages: bool = Field(
+        default=True, alias="COORDINATOR_ACCEPT_ROOT_MESSAGES"
+    )
 
     @field_validator("search_relevance_percent", "search_popularity_percent")
     @classmethod
@@ -99,7 +101,8 @@ class Settings(BaseSettings):
         if total != 100:
             raise ValueError(
                 "SEARCH_RELEVANCE_PERCENT and SEARCH_POPULARITY_PERCENT must sum to 100 "
-                f"(got {self.search_relevance_percent} + {self.search_popularity_percent} = {total})"
+                f"(got {self.search_relevance_percent} "
+                f"+ {self.search_popularity_percent} = {total})"
             )
         return self
 

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
+from itertools import islice
 from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
 
 from melody.logging import get_logger
-from melody.models import Album, Playlist, Track
+from melody.models import SEARCH_BATCH_SIZE, Album, Playlist, Track
+from melody.protocols import ISubsonicClient
 from melody.subsonic.errors import (
     AlbumNotFoundError,
     PlaylistNotFoundError,
@@ -21,9 +24,9 @@ from melody.subsonic.errors import (
     SubsonicError,
     TrackNotFoundError,
 )
-from melody.protocols import ISubsonicClient
 from melody.subsonic.xml_utils import (
-    _findall,
+    _field,
+    _iter_children,
     check_response_status,
     find_search_result3,
     parse_album,
@@ -63,7 +66,7 @@ class SubsonicClient(ISubsonicClient):
     def base_url(self) -> str:
         return self._base_url
 
-    async def _get_session(self) -> aiohttp.ClientSession:
+    def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT)
         return self._session
@@ -89,20 +92,20 @@ class SubsonicClient(ISubsonicClient):
 
     async def _fetch_xml(self, endpoint: str, extra: dict[str, Any] | None = None) -> ET.Element:
         url = self._rest_url(endpoint, extra)
-        session = await self._get_session()
+        session = self._get_session()
         try:
             async with session.get(url) as resp:
                 if resp.status == 401:
                     raise SubsonicAuthError("Subsonic authentication failed")
                 if resp.status >= 400:
-                    body = await resp.text()
-                    raise SubsonicError(f"HTTP {resp.status} from {endpoint}: {body[:200]}")
-                text = await resp.text()
-        except aiohttp.ClientError as exc:
-            raise SubsonicError(f"Network error calling {endpoint}: {exc}") from exc
+                    body = (await resp.content.read(200)).decode(errors="replace")
+                    raise SubsonicError(f"HTTP {resp.status} from {endpoint}: {body}")
+                data = await resp.read()
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise SubsonicError(f"Network error calling {endpoint}: {type(exc).__name__}") from exc
 
         try:
-            root = ET.fromstring(text)
+            root = ET.fromstring(data)
         except ET.ParseError as exc:
             raise SubsonicError(f"Invalid XML from {endpoint}") from exc
 
@@ -113,18 +116,20 @@ class SubsonicClient(ISubsonicClient):
         self,
         query: str,
         *,
-        song_count: int = 20,
-        album_count: int = 20,
-        artist_count: int = 0,
+        limit: int,
+        song_offset: int = 0,
+        album_offset: int = 0,
     ) -> ET.Element | None:
         """Call search3 with non-zero song/album counts (Octo Fiesta recommendation)."""
         root = await self._fetch_xml(
             "search3.view",
             {
                 "query": query,
-                "songCount": song_count,
-                "albumCount": album_count,
-                "artistCount": artist_count,
+                "songCount": limit,
+                "albumCount": limit,
+                "artistCount": 0,
+                "songOffset": song_offset or None,
+                "albumOffset": album_offset or None,
             },
         )
         return find_search_result3(root)
@@ -145,58 +150,41 @@ class SubsonicClient(ISubsonicClient):
             )
             return
 
-        child_counts = search_result3_child_counts(result)
-        logger.info(
-            "search3 query=%r kind=%s backend=%s parsed=%s xml=%s",
-            query,
-            kind,
-            self._base_url,
-            parsed_count,
-            child_counts,
-        )
-        if parsed_count == 0 and child_counts:
-            logger.warning(
-                "search3 query=%r kind=%s backend=%s: XML had children %s but parsed 0 %s — "
-                "check response format",
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "search3 query=%r kind=%s backend=%s parsed=%s xml=%s",
                 query,
                 kind,
                 self._base_url,
-                child_counts,
-                kind,
+                parsed_count,
+                search_result3_child_counts(result),
             )
 
-    async def search_tracks(self, query: str, limit: int = 20) -> list[Track]:
-        result = await self._search3(query, song_count=limit, album_count=limit)
-        if result is None:
-            self._log_search3_result(query, "track", None, 0)
+    async def search_tracks(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Track]:
+        if limit <= 0:
             return []
-
-        tracks = parse_search_tracks(result)[:limit]
+        result = await self._search3(query, limit=limit, song_offset=offset)
+        tracks = parse_search_tracks(result, limit=limit) if result is not None else []
         self._log_search3_result(query, "track", result, len(tracks))
-        for index, track in enumerate(tracks[:5]):
-            logger.debug("  track[%s] id=%s name=%r", index, track.id, track.display_name)
         return tracks
 
-    async def search_albums(self, query: str, limit: int = 20) -> list[Album]:
-        result = await self._search3(query, song_count=limit, album_count=limit)
-        if result is None:
-            self._log_search3_result(query, "album", None, 0)
+    async def search_albums(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Album]:
+        if limit <= 0:
             return []
-
-        albums = parse_search_albums(result)[:limit]
+        result = await self._search3(query, limit=limit, album_offset=offset)
+        albums = parse_search_albums(result, limit=limit) if result is not None else []
         self._log_search3_result(query, "album", result, len(albums))
-        for index, album in enumerate(albums[:5]):
-            logger.debug(
-                "  album[%s] id=%s name=%r artist=%r song_count=%s",
-                index,
-                album.id,
-                album.name,
-                album.artist,
-                album.song_count,
-            )
         return albums
 
-    async def search_playlists(self, query: str, limit: int = 20) -> list[Playlist]:
+    async def search_playlists(
+        self, query: str, limit: int = SEARCH_BATCH_SIZE, *, offset: int = 0
+    ) -> list[Playlist]:
+        if limit <= 0:
+            return []
         root = await self._fetch_xml("getPlaylists.view")
         playlists_el = root.find(".//{http://subsonic.org/restapi}playlists")
         if playlists_el is None:
@@ -205,13 +193,11 @@ class SubsonicClient(ISubsonicClient):
             return []
 
         query_lower = query.lower()
-        matches: list[Playlist] = []
-        for pl_el in _findall(playlists_el, "playlist"):
-            playlist = parse_playlist_meta(pl_el)
-            if query_lower in playlist.name.lower():
-                matches.append(playlist)
-            if len(matches) >= limit:
-                break
+        matching = (
+            element for element in _iter_children(playlists_el, "playlist")
+            if query_lower in _field(element, "name").lower()
+        )
+        matches = [parse_playlist_meta(el) for el in islice(matching, offset, offset + limit)]
         logger.info(
             "getPlaylists filter query=%r backend=%s count=%s",
             query,
@@ -291,26 +277,24 @@ class SubsonicClient(ISubsonicClient):
     async def open_stream(self, song_id: str) -> tuple[str, AsyncIterator[bytes]]:
         """Return (Content-Type, audio byte stream)."""
         url = self.stream_url(song_id)
-        session = await self._get_session()
+        session = self._get_session()
 
         try:
             resp = await session.get(url)
-        except aiohttp.ClientError as exc:
-            raise StreamError(f"Stream network error for song {song_id}: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise StreamError(
+                f"Stream network error for song {song_id}: {type(exc).__name__}"
+            ) from exc
 
         if resp.status == 401:
-            await resp.release()
+            resp.release()
             raise SubsonicAuthError("Stream authentication failed")
-        if resp.status >= 400:
-            body = await resp.text()
-            await resp.release()
-            raise StreamError(f"Stream HTTP {resp.status} for song {song_id}: {body[:200]}")
 
         content_type = resp.headers.get("Content-Type", "")
-        if "xml" in content_type or "json" in content_type:
-            body = await resp.text()
-            await resp.release()
-            raise StreamError(f"Stream returned error body: {body[:300]}")
+        if resp.status >= 400 or any(kind in content_type.lower() for kind in ("xml", "json")):
+            async with resp:
+                body = (await resp.content.read(300)).decode(errors="replace")
+            raise StreamError(f"Stream HTTP {resp.status} for song {song_id}: {body}")
 
         async def body() -> AsyncIterator[bytes]:
             total = 0
@@ -328,7 +312,7 @@ class SubsonicClient(ISubsonicClient):
                     content_type,
                 )
             finally:
-                await resp.release()
+                resp.release()
 
         return content_type, body()
 

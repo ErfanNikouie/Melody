@@ -113,6 +113,7 @@ class PlaybackEngine:
         self._elapsed_seconds = 0.0
         self._state = PlaybackState.IDLE
         task = self._task
+        self._task = None
         if task is not None and not task.done():
             task.cancel()
         transcoder = self._active_transcoder
@@ -120,12 +121,7 @@ class PlaybackEngine:
             self._active_transcoder = None
             transcoder._released_to_drain = True
             transcoder.dispose_sync()
-            transcoder = None
-        if task is not None and task.done():
-            if self._task is task:
-                self._task = None
-            return
-        if task is not None:
+        if task is not None and not task.done():
             self._pending_drains.append((task, None))
             self._schedule_drain_worker()
 
@@ -258,27 +254,31 @@ class PlaybackEngine:
 
     def pause(self) -> None:
         self._pause_event.clear()
-        if self._state == PlaybackState.PLAYING:
+        if self._state in (PlaybackState.PLAYING, PlaybackState.BUFFERING):
             self._state = PlaybackState.PAUSED
 
     def resume(self) -> None:
         self._pause_event.set()
         if self._state == PlaybackState.PAUSED:
-            self._state = PlaybackState.PLAYING
+            self._state = (
+                PlaybackState.PLAYING if self._elapsed_seconds else PlaybackState.BUFFERING
+            )
 
     async def play_current(self, *, announce: bool = True) -> None:
         if self._task and not self._task.done():
             self.stop()
 
+        generation = self._playback_generation
         if self._queue.needs_repeat_refill:
             await self._refill_repeat_from_subsonic()
+        if self._is_stopped(generation) or self._queue.current is None:
+            return
 
-        generation = self._playback_generation
-        self._pause_event.set()
         self._announce_next_track = announce
         self._task = asyncio.create_task(self._playback_loop(generation))
 
     async def _playback_loop(self, generation: int) -> None:
+        played_in_cycle = False
         while not self._is_stopped(generation):
             item = self._queue.current
             if item is None:
@@ -289,8 +289,9 @@ class PlaybackEngine:
                 await self._on_track_start(item.track)
             self._announce_next_track = True
 
+            played = False
             try:
-                await self._play_item(item, generation=generation)
+                played = await self._play_item(item, generation=generation)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -303,52 +304,63 @@ class PlaybackEngine:
             if self._is_stopped(generation):
                 return
 
-            nxt = self._queue.on_track_finished()
-            if nxt is None and self._queue.needs_repeat_refill:
+            played_in_cycle |= played
+            nxt = self._queue.on_track_finished(allow_repeat=played)
+            if nxt is None and played_in_cycle and self._queue.needs_repeat_refill:
                 nxt = await self._refill_repeat_from_subsonic()
+                played_in_cycle = False
             if nxt is None:
                 self._state = PlaybackState.IDLE
                 return
 
     async def _refill_repeat_from_subsonic(self) -> QueueItem | None:
         queue = self._queue
+        album_id = queue.source_album_id
+        playlist_id = queue.source_playlist_id
         items: list[QueueItem] = []
         try:
-            if queue.source_album_id:
-                album = await self._subsonic.get_album(queue.source_album_id)
+            if album_id:
+                album = await self._subsonic.get_album(album_id)
                 items = [
-                    QueueItem(track=t, source_album_id=queue.source_album_id)
+                    QueueItem(track=t, source_album_id=album_id)
                     for t in album.tracks
                     if t.id
                 ]
-            elif queue.source_playlist_id:
-                playlist = await self._subsonic.get_playlist(queue.source_playlist_id)
+            elif playlist_id:
+                playlist = await self._subsonic.get_playlist(playlist_id)
                 items = [
-                    QueueItem(track=t, source_playlist_id=queue.source_playlist_id)
+                    QueueItem(track=t, source_playlist_id=playlist_id)
                     for t in playlist.tracks
                     if t.id
                 ]
         except Exception:
             logger.exception(
                 "Repeat-all refill failed album_id=%s playlist_id=%s",
-                queue.source_album_id,
-                queue.source_playlist_id,
+                album_id,
+                playlist_id,
             )
             return None
-        return queue.refill_after_repeat(items)
+        if (
+            queue.needs_repeat_refill
+            and queue.source_album_id == album_id
+            and queue.source_playlist_id == playlist_id
+        ):
+            return queue.refill_after_repeat(items)
+        return queue.current
 
-    async def _play_item(self, item: QueueItem, *, generation: int | None = None) -> None:
+    async def _play_item(self, item: QueueItem, *, generation: int | None = None) -> bool:
         gen = self._playback_generation if generation is None else generation
         track = item.track
         self._active_track = track
         self._elapsed_seconds = 0.0
         stream_url = self._subsonic.stream_url(track.id)
-        self._state = PlaybackState.BUFFERING
+        self._state = (
+            PlaybackState.BUFFERING if self._pause_event.is_set() else PlaybackState.PAUSED
+        )
         logger.info(
-            "Starting playback track_id=%s title=%s url=%s",
+            "Starting playback track_id=%s title=%s",
             track.id,
             track.display_name,
-            stream_url,
         )
 
         transcoder = FFmpegTranscoder()
@@ -362,15 +374,11 @@ class PlaybackEngine:
         first_frame_timeout = 30.0
 
         async def read_next_frame() -> bytes | None:
-            if pcm_iter is None:
-                return None
             try:
-                if frames_sent == 0:
-                    return await asyncio.wait_for(
-                        pcm_iter.__anext__(),
-                        timeout=first_frame_timeout,
-                    )
-                return await pcm_iter.__anext__()
+                if frames_sent == 0 and not pending_batch:
+                    async with asyncio.timeout(first_frame_timeout):
+                        return await anext(pcm_iter)
+                return await anext(pcm_iter)
             except StopAsyncIteration:
                 return None
             except TimeoutError:
@@ -383,29 +391,29 @@ class PlaybackEngine:
                 return None
 
         async def flush_batch() -> None:
-            nonlocal frames_sent
+            nonlocal frames_sent, pending_batch
             if not pending_batch:
                 return
+            batch, pending_batch = pending_batch, []
             first_flush = frames_sent == 0
-            if self._volume >= 1.0 - 1e-9:
-                scaled = pending_batch
+            if self._volume < 1.0 - 1e-9:
+                batch = [self._scale_pcm(chunk) for chunk in batch]
+            if len(batch) > 1 and self._send_pcm_batch is not None:
+                await self._send_pcm_batch(batch)
             else:
-                scaled = [self._scale_pcm(chunk) for chunk in pending_batch]
-            if self._send_pcm_batch is not None:
-                await self._send_pcm_batch(scaled)
-            else:
-                for chunk in scaled:
+                for chunk in batch:
                     await self._send_pcm(chunk)
-            frames_sent += len(pending_batch)
+            frames_sent += len(batch)
             self._elapsed_seconds = frames_sent * FRAME_DURATION_SEC
             if first_flush:
+                if self._pause_event.is_set():
+                    self._state = PlaybackState.PLAYING
                 logger.info(
                     "PCM playback started track_id=%s mumble_buffer=%.2fs first_pcm_ms=%.0f",
                     track.id,
                     self._get_buffer_size(),
                     (time.monotonic() - playback_started) * 1000,
                 )
-            pending_batch.clear()
 
         try:
             await transcoder.start_from_url(
@@ -414,8 +422,7 @@ class PlaybackEngine:
                 analyzeduration=self._ffmpeg_analyzeduration,
             )
             if self._is_stopped(gen):
-                return
-            self._state = PlaybackState.PLAYING
+                return False
             pcm_iter = transcoder.read_pcm_frames().__aiter__()
             pacer = PcmPacer(
                 self._get_buffer_size,
@@ -424,34 +431,30 @@ class PlaybackEngine:
             )
             loop = asyncio.get_running_loop()
 
-            while not pacer.primed and not self._is_stopped(gen):
-                if frames_sent >= max_prebuffer_frames:
-                    pacer.force_prime(loop)
-                    break
-                frame = await read_next_frame()
-                if frame is None:
-                    break
-                if self._is_stopped(gen):
-                    break
-                await self._pause_event.wait()
-                pending_batch.append(frame)
-                if len(pending_batch) >= prebuffer_batch_size:
-                    await flush_batch()
-                pacer.delay_before_next_frame(loop)
-
             while not self._is_stopped(gen):
-                await pacer.wait(loop)
-                frame = await read_next_frame()
-                if frame is None:
-                    break
+                if pacer.primed:
+                    await pacer.wait(loop)
+                await self._pause_event.wait()
                 if self._is_stopped(gen):
                     break
+                frame = await read_next_frame()
+                if frame is None:
+                    if not self._is_stopped(gen):
+                        await flush_batch()
+                    break
                 await self._pause_event.wait()
+                if self._is_stopped(gen):
+                    break
                 pending_batch.append(frame)
-                await flush_batch()
+                at_prebuffer_limit = frames_sent + len(pending_batch) >= max_prebuffer_frames
+                if pacer.primed or at_prebuffer_limit or len(pending_batch) >= prebuffer_batch_size:
+                    await flush_batch()
+                if not pacer.primed:
+                    if at_prebuffer_limit:
+                        pacer.force_prime(loop)
+                    elif not pending_batch:
+                        pacer.delay_before_next_frame(loop)
         finally:
-            if pending_batch and not self._is_stopped(gen):
-                await flush_batch()
             if getattr(transcoder, "_released_to_drain", False) is True:
                 if self._active_transcoder is transcoder:
                     self._active_transcoder = None
@@ -479,3 +482,4 @@ class PlaybackEngine:
                         track.id,
                         transcoder.stderr_summary(),
                     )
+        return frames_sent > 0
