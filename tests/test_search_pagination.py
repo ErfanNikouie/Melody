@@ -90,7 +90,7 @@ async def test_search_page_feedback_handles_empty_invalid_and_long_results() -> 
 
     feedback.reset_mock()
     await handler.handle_search(parser.parse("m/search --page-size=50 LONG"), feedback)
-    replies = [call.args[0] for call in feedback.await_args_list[1:]]
+    replies = [call.args[0] for call in feedback.await_args_list]
     assert len(replies) > 1
     assert all("Page 1" in reply and len(reply.encode()) <= 4000 for reply in replies)
     assert all("&lt;long&amp;&gt;" in reply for reply in replies)

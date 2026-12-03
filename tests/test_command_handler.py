@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -146,7 +147,7 @@ async def test_feedback_uses_channel_when_no_notify() -> None:
 
 
 @pytest.mark.asyncio
-async def test_play_shows_searching_and_queues_track() -> None:
+async def test_play_announces_once_in_channel() -> None:
     track = Track(id="1", title="Song", artist="Artist")
     match = SearchMatch(kind="track", score=90, track=track)
     session = _Session()
@@ -164,9 +165,9 @@ async def test_play_shows_searching_and_queues_track() -> None:
 
     assert not session.replaced
     assert not session.stop_waited
-    assert notified[0] == "🔍 <b>Searching</b>…"
-    assert any("Playing" in text for text in notified)
-    assert any("Playing" in text for text in session.messages)
+    assert notified == []
+    assert len(session.messages) == 1
+    assert "Playing" in session.messages[0]
     assert session.queue.current is not None
 
 
@@ -220,8 +221,9 @@ async def test_search_returns_top_results() -> None:
         session,  # type: ignore[arg-type]
     )
 
-    assert any("Search results" in text for text in session.messages)
-    assert any("Song 0" in text for text in session.messages)
+    assert len(session.messages) == 1
+    assert "Search results" in session.messages[0]
+    assert "Song 0" in session.messages[0]
 
 
 @pytest.mark.asyncio
@@ -279,12 +281,29 @@ async def test_album_play_announces_in_channel_when_whispered() -> None:
         notify=notify,
     )
 
-    assert notified
-    assert session.messages
-    assert notified[0] == "🔍 <b>Searching</b>…"
-    assert any("Playing" in text for text in notified)
-    assert any("Playing" in text for text in session.messages)
-    assert notified[-1] == session.messages[-1]
+    assert notified == []
+    assert len(session.messages) == 1
+    assert "Playing" in session.messages[0]
+
+
+async def test_play_whispers_once_if_channel_post_fails() -> None:
+    track = Track(id="1", title="Song", artist="Artist")
+    handler = CommandHandler(search=_Search(SearchMatch(kind="track", score=90, track=track)))
+    session = _Session()
+    session.send_message = AsyncMock(return_value=False)
+    notify = AsyncMock()
+    channel_fallback = AsyncMock()
+
+    await handler.handle(
+        ParsedCommand(name="play", options=CommandOptions(), query="song"),
+        session,
+        notify=notify,
+        channel_fallback=channel_fallback,
+    )
+
+    session.send_message.assert_awaited_once()
+    notify.assert_awaited_once_with(session.send_message.await_args.args[0])
+    channel_fallback.assert_not_awaited()
 
 
 @pytest.mark.asyncio

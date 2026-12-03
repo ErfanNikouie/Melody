@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 ROOT_CHANNEL_ID = 0
@@ -31,6 +32,43 @@ def load_pymumble() -> tuple[Any, type[Exception]]:
     return pymumble, ConnectionRejectedError
 
 
+@cache
+def load_melody_client() -> tuple[type, type[Exception]]:
+    """Adapt the pinned PyMumble client for chat and outbound music."""
+    from mumble.constants import TCP_MSG_TYPE
+    from mumble.Mumble_pb2 import ChannelState, UserState
+
+    pymumble, connection_rejected_error = load_pymumble()
+
+    class MelodyMumble(pymumble.Mumble):
+        def init_connection(self) -> None:
+            # PyMumble uses one flag for both its outgoing encoder and per-user receivers.
+            self.enable_audio = self.stereo
+            try:
+                super().init_connection()
+            finally:
+                self.enable_audio = False
+
+        def dispatch_control_message(self, message_type: int, payload: bytes) -> None:
+            # Melody uses TCP transport. Discard voice before parsing or logging it.
+            if message_type == TCP_MSG_TYPE.UDPTunnel:
+                return
+            if message_type == TCP_MSG_TYPE.UserState:
+                state = UserState.FromString(payload)
+                for field in ("comment", "comment_hash", "texture", "texture_hash"):
+                    state.ClearField(field)
+                self.users.update(state)
+            elif message_type == TCP_MSG_TYPE.ChannelState:
+                state = ChannelState.FromString(payload)
+                state.ClearField("description")
+                state.ClearField("description_hash")
+                self.channels.update(state)
+            else:
+                super().dispatch_control_message(message_type, payload)
+
+    return MelodyMumble, connection_rejected_error
+
+
 def bind_callbacks(
     mumble: Any,
     *,
@@ -48,29 +86,6 @@ def bind_callbacks(
             lambda _user, changes: on_users_changed() if "channel_id" in changes else None
         )
         mumble.callbacks.user_removed.set_handler(lambda _user, _msg: on_users_changed())
-
-
-def _mute_user_incoming_audio(user: Any) -> None:
-    sound = getattr(user, "sound", None)
-    if sound is None:
-        return
-    sound.set_receive_sound(False)
-    lock = getattr(sound, "lock", None)
-    queue = getattr(sound, "queue", None)
-    if lock is not None and queue is not None:
-        lock.acquire()
-        try:
-            queue.clear()
-        finally:
-            lock.release()
-
-
-def disable_incoming_audio(mumble: Any) -> None:
-    """Transmit-only mode: do not decode or buffer other users' voice in RAM."""
-    mumble.callbacks.sound_received.set_handler(lambda _user, _chunk: None)
-    mumble.callbacks.user_created.set_handler(_mute_user_incoming_audio)
-    for user in mumble.users.by_session().values():
-        _mute_user_incoming_audio(user)
 
 
 def clear_callbacks(mumble: Any) -> None:

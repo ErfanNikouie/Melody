@@ -19,7 +19,6 @@ from melody.commands.messages import (
     format_resumed,
     format_search_failed,
     format_search_result_messages,
-    format_searching,
     format_stopped,
     format_volume,
     format_volume_usage,
@@ -194,8 +193,6 @@ class CommandHandler:
         channel_fallback: NotifyCallback | None = None,
     ) -> None:
         started = time.monotonic()
-        await feedback(format_searching())
-
         match = await self._resolve_match(command, feedback, search_task=search_task)
         if match is None:
             return
@@ -246,7 +243,6 @@ class CommandHandler:
             await feedback(format_need_query())
             return
 
-        await feedback(format_searching())
         page = command.options.page
         try:
             results = await self._search.search_top(command.query, command.options)
@@ -294,14 +290,13 @@ class CommandHandler:
         notify: NotifyCallback | None,
         channel_fallback: NotifyCallback | None = None,
     ) -> None:
-        """Post a playing announcement; whispered play also posts to channel chat."""
+        """Announce playback in the channel, falling back to one other route."""
         msg = format_playing(match.display_name, match.track_count)
-        if notify:
-            await notify(msg)
         if await session.send_message(msg):
             return
-        if channel_fallback is not None:
-            await channel_fallback(msg)
+        fallback = notify or channel_fallback
+        if fallback is not None:
+            await fallback(msg)
 
     def _apply_queue_options(
         self,

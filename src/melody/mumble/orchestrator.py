@@ -12,7 +12,6 @@ from melody.commands.handler import CommandHandler, SearchTask
 from melody.commands.messages import (
     format_already_leaving,
     format_command_failed,
-    format_joining_channel,
     format_leaving_channel,
 )
 from melody.commands.parser import CommandParser
@@ -164,7 +163,7 @@ class MumbleOrchestrator:
         search_tasks = self._handler.start_search_tasks(commands)
 
         try:
-            player, _spawned = await self._acquire_player_for_message(message, notify=notify)
+            player, _spawned = await self._acquire_player_for_message(message)
         except asyncio.CancelledError:
             await self._cancel_search_tasks(search_tasks)
             raise
@@ -205,28 +204,18 @@ class MumbleOrchestrator:
         if existing is not None and existing.connection.is_connected:
             await self._ensure_player_listener(existing)
             return existing
-        player, _spawned = await self._acquire_player_for_message(message, notify=None)
+        player, _spawned = await self._acquire_player_for_message(message)
         return player
 
     async def _acquire_player_for_message(
         self,
         message: ParsedTextMessage,
-        *,
-        notify: NotifyCallback | None,
     ) -> tuple[PlayerBot, bool]:
         channel_id = message.sender_channel_id
         channel_name = message.sender_channel_name
         if self._pool.is_releasing(channel_id):
             raise RuntimeError("MelodyPlayer is leaving this channel — try again in a moment")
         await self._pool.wait_until_released(channel_id)
-        spawning = not self._pool.has_channel(channel_id)
-
-        if spawning:
-            await self._coordinator.send_to_channel(
-                channel_id,
-                format_joining_channel(channel_name),
-            )
-
         started = time.monotonic()
         player, _created = await self._pool.acquire(channel_id, channel_name)
         logger.debug(

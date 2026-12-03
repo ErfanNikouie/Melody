@@ -404,14 +404,6 @@ async def test_spawned_coordinator_command_keeps_whisper_notify() -> None:
     orchestrator = _make_orchestrator()
     captured: dict[str, NotifyCallback | None] = {}
 
-    async def fake_acquire(
-        message: ParsedTextMessage,
-        *,
-        notify: NotifyCallback | None,
-    ) -> tuple[MagicMock, bool]:
-        _ = message, notify
-        return _make_player(), True
-
     async def fake_run_commands(
         commands,
         player,
@@ -424,7 +416,8 @@ async def test_spawned_coordinator_command_keeps_whisper_notify() -> None:
         _ = commands, player, message, search_tasks, spawned
         captured["notify"] = notify
 
-    orchestrator._acquire_player_for_message = fake_acquire  # type: ignore[method-assign]
+    orchestrator._pool.acquire = AsyncMock(return_value=(_make_player(), True))
+    orchestrator._ensure_player_listener = AsyncMock()
     orchestrator._run_commands = fake_run_commands  # type: ignore[method-assign]
     orchestrator._coordinator.send_to_channel = AsyncMock(return_value=True)
 
@@ -441,3 +434,4 @@ async def test_spawned_coordinator_command_keeps_whisper_notify() -> None:
     await orchestrator._dispatch_coordinator_text(message)
 
     assert captured["notify"] is not None
+    orchestrator._coordinator.send_to_channel.assert_not_awaited()

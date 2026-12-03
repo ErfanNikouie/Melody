@@ -94,6 +94,10 @@ No layer imports from Mumble or App. Commands talk to sessions through `IChannel
 2. FFmpeg transcodes encoded audio → s16le 48 kHz stereo PCM
 3. PCM frames sent to Mumble via [PyMumble](https://github.com/oopsbagel/pymumble)
 
+MelodyPlayer sends music and discards incoming voice as soon as the Mumble
+transport identifies a voice frame. Each player keeps an outgoing Opus encoder
+and skips receive buffers and decoders for other users.
+
 ## Supported Subsonic backends
 
 Melody uses the standard [Subsonic REST API](https://www.subsonic.org/pages/api.jsp) and works with any compatible server:

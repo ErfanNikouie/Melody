@@ -15,9 +15,8 @@ from melody.mumble.pymumble_util import (
     ParsedTextMessage,
     bind_callbacks,
     clear_callbacks,
-    disable_incoming_audio,
     get_session_id,
-    load_pymumble,
+    load_melody_client,
     parse_text_message,
 )
 from melody.playback.ffmpeg import FRAME_DURATION_SEC
@@ -229,7 +228,7 @@ class MumbleConnection:
 
     def _run(self) -> None:
         try:
-            pymumble, connection_rejected_error = load_pymumble()
+            client_type, connection_rejected_error = load_melody_client()
         except Exception:
             logger.exception("Failed to load pymumble for user=%s", self._username)
             if self._loop:
@@ -244,14 +243,15 @@ class MumbleConnection:
                 self._port,
                 self._reconnect,
             )
-            self._mumble = pymumble.Mumble(
+            self._mumble = client_type(
                 self._host,
                 self._username,
                 port=self._port,
                 password=self._password,
                 reconnect=self._reconnect,
                 stereo=self._stereo,
-                enable_audio=self._stereo,
+                enable_audio=False,
+                force_tcp_only=True,
                 certfile=self._certfile,
                 keyfile=self._keyfile,
                 client_type=self._client_type,
@@ -330,19 +330,14 @@ class MumbleConnection:
             if getattr(self._mumble, "server_max_bandwidth", None) is not None:
                 self._mumble.set_bandwidth(128000)
             sound_out = self._mumble.send_audio
-            sound_out.set_audio_per_packet(0.04)
+            sound_out.set_audio_per_packet(FRAME_DURATION_SEC)
             myself = self._mumble.users.myself
             if myself is None:
                 logger.warning("Voice setup skipped user=%s (myself unknown)", self._username)
                 return
-            disable_incoming_audio(self._mumble)
-            myself.self_mute = False
-            myself.self_deaf = False
-            myself.suppress = False
-            try:
-                myself.register()
-            except Exception:
-                pass
+            if myself.self_mute or myself.self_deaf:
+                # The server also clears self-deaf when self-mute is switched off.
+                myself.self_mute = False
             encoder_ready = self._mumble.send_audio.encoder is not None
             if encoder_ready:
                 self._encoder_ready = True
