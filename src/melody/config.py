@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     pcm_target_buffer_ms: int = Field(default=80, alias="PCM_TARGET_BUFFER_MS")
     pcm_max_prebuffer_frames: int = Field(default=6, alias="PCM_MAX_PREBUFFER_FRAMES")
     pcm_prebuffer_batch_size: int = Field(default=1, alias="PCM_PREBUFFER_BATCH_SIZE")
+    mumble_opus_complexity: int | None = Field(
+        default=None, ge=0, le=10, alias="MUMBLE_OPUS_COMPLEXITY"
+    )
 
     # Search ranking (must sum to 100)
     search_relevance_percent: int = Field(default=85, alias="SEARCH_RELEVANCE_PERCENT")

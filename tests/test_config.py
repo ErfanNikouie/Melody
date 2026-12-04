@@ -54,3 +54,10 @@ def test_starting_volume_default_and_custom() -> None:
 def test_starting_volume_must_be_0_to_100() -> None:
     with pytest.raises(ValidationError, match="STARTING_VOLUME"):
         Settings(**_minimal_env(STARTING_VOLUME=101))  # type: ignore[arg-type]
+
+
+def test_opus_complexity_is_optional_and_bounded() -> None:
+    assert Settings(**_minimal_env()).mumble_opus_complexity is None
+    assert Settings(**_minimal_env(MUMBLE_OPUS_COMPLEXITY=7)).mumble_opus_complexity == 7
+    with pytest.raises(ValidationError, match="MUMBLE_OPUS_COMPLEXITY"):
+        Settings(**_minimal_env(MUMBLE_OPUS_COMPLEXITY=11))

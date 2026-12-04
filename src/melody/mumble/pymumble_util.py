@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
+from melody.playback.ffmpeg import FRAME_DURATION_SEC
+
 ROOT_CHANNEL_ID = 0
 
 
@@ -33,6 +35,29 @@ def load_pymumble() -> tuple[Any, type[Exception]]:
 
 
 @cache
+def _load_send_audio() -> type:
+    from mumble.audio import SendAudio
+
+    class PlayerSendAudio(SendAudio):
+        def _create_encoder(self) -> None:
+            super()._create_encoder()
+            complexity = self.mumble_object.opus_complexity
+            if self.encoder is not None and complexity is not None:
+                self.encoder.complexity = complexity
+
+        def send_audio(self) -> None:
+            pump = self.mumble_object.audio_pump
+            if pump is not None:
+                pump(self)
+            if self.pcm:
+                super().send_audio()
+            elif not self.queue_empty.is_set():
+                self.queue_empty.set()
+
+    return PlayerSendAudio
+
+
+@cache
 def load_melody_client() -> tuple[type, type[Exception]]:
     """Adapt the pinned PyMumble client for chat and outbound music."""
     from mumble.constants import TCP_MSG_TYPE
@@ -41,13 +66,21 @@ def load_melody_client() -> tuple[type, type[Exception]]:
     pymumble, connection_rejected_error = load_pymumble()
 
     class MelodyMumble(pymumble.Mumble):
+        audio_pump: Callable[[Any], None] | None = None
+        opus_complexity: int | None = None
+
         def init_connection(self) -> None:
-            # PyMumble uses one flag for both its outgoing encoder and per-user receivers.
-            self.enable_audio = self.stereo
-            try:
-                super().init_connection()
-            finally:
-                self.enable_audio = False
+            # Keep PyMumble's combined send/receive flag off and install only the sender.
+            self.enable_audio = False
+            super().init_connection()
+            if self.stereo:
+                self.send_audio = _load_send_audio()(
+                    self,
+                    FRAME_DURATION_SEC,
+                    self.bandwidth,
+                    stereo=True,
+                    opus_profile=self.get_codec_profile(),
+                )
 
         def dispatch_control_message(self, message_type: int, payload: bytes) -> None:
             # Melody uses TCP transport. Discard voice before parsing or logging it.

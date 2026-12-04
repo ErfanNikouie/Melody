@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import queue
 import threading
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import Any
 
 from melody.logging import get_logger
@@ -32,7 +33,6 @@ _MESSAGE_RETRIES = 3
 _MESSAGE_RETRY_DELAY = 0.15
 _CHANNEL_JOIN_RETRIES = 10
 _CHANNEL_JOIN_DELAY = 0.03
-_PCM_STOP = object()
 _DISCONNECT_TIMEOUT = 4.0
 _CONNECT_TIMEOUT = 20.0
 _PCM_QUEUE_MAX = 12
@@ -50,6 +50,7 @@ class MumbleConnection:
         *,
         reconnect: bool = True,
         stereo: bool = True,
+        opus_complexity: int | None = None,
         certfile: str | None = None,
         keyfile: str | None = None,
         client_type: int = 1,
@@ -64,6 +65,7 @@ class MumbleConnection:
         self._password = password
         self._reconnect = reconnect
         self._stereo = stereo
+        self._opus_complexity = opus_complexity
         self._certfile = certfile
         self._keyfile = keyfile
         self._client_type = client_type
@@ -84,10 +86,9 @@ class MumbleConnection:
             max_workers=1,
             thread_name_prefix=f"mumble-sync-{username[:24]}",
         )
-        self._pcm_queue: queue.Queue[tuple[int, bytes] | object] = queue.Queue(_PCM_QUEUE_MAX)
-        self._pcm_writer: threading.Thread | None = None
-        self._pcm_generation = 0
+        self._pcm_queue: deque[bytes] = deque()
         self._pcm_lock = threading.Lock()
+        self._pcm_clear_waiter: asyncio.Future[None] | None = None
 
     @property
     def username(self) -> str:
@@ -137,7 +138,6 @@ class MumbleConnection:
             self._thread = None
         if self._thread is None:
             self._mumble = None
-        await self._join_pcm_writer()
         self._encoder_ready = False
         self._loop = None
         self._on_connected_cb = None
@@ -154,7 +154,6 @@ class MumbleConnection:
         await self._stop_client(1.5)
         self._mumble = None
         self._encoder_ready = False
-        await self._join_pcm_writer()
         if self._thread is not None and not self._thread.is_alive():
             self._thread = None
         try:
@@ -178,48 +177,13 @@ class MumbleConnection:
         self._accept_events = False
         self._connected = False
         self._on_text = None
-        self._drain_pcm_queue()
-        if self._pcm_writer is not None:
-            self._pcm_queue.put_nowait(_PCM_STOP)
+        self._discard_queued_pcm()
         if self._mumble is None:
             return
         clear_callbacks(self._mumble)
+        self._mumble.audio_pump = None
         self._mumble.reconnect = False
         self._mumble.exit = True
-
-    def _start_pcm_writer(self) -> None:
-        if not self._stereo or not self._accept_events:
-            return
-        if self._pcm_writer is not None and self._pcm_writer.is_alive():
-            return
-        self._drain_pcm_queue()
-        self._pcm_writer = threading.Thread(
-            target=self._pcm_writer_loop,
-            name=f"pcm-{self._username}",
-            daemon=True,
-        )
-        if self._accept_events:
-            self._pcm_writer.start()
-
-    def _pcm_writer_loop(self) -> None:
-        while True:
-            item = self._pcm_queue.get()
-            if item is _PCM_STOP:
-                break
-            if isinstance(item, tuple):
-                generation, data = item
-                with self._pcm_lock:
-                    if generation == self._pcm_generation:
-                        self._send_pcm_sync(data)
-
-    async def _join_pcm_writer(self) -> None:
-        writer = self._pcm_writer
-        if writer is not None and writer.ident is not None:
-            await asyncio.to_thread(writer.join, 2.0)
-            if writer.is_alive():
-                logger.warning("PCM writer did not stop user=%s", self._username)
-            else:
-                self._pcm_writer = None
 
     async def _run_sync(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run pymumble work on a dedicated single-thread executor."""
@@ -258,6 +222,8 @@ class MumbleConnection:
             )
             if self._stereo:
                 self._mumble.set_codec_profile("audio")
+                self._mumble.audio_pump = self._pump_pcm
+                self._mumble.opus_complexity = self._opus_complexity
             bind_callbacks(
                 self._mumble,
                 on_text=self._handle_text,
@@ -329,8 +295,6 @@ class MumbleConnection:
                 return
             if getattr(self._mumble, "server_max_bandwidth", None) is not None:
                 self._mumble.set_bandwidth(128000)
-            sound_out = self._mumble.send_audio
-            sound_out.set_audio_per_packet(FRAME_DURATION_SEC)
             myself = self._mumble.users.myself
             if myself is None:
                 logger.warning("Voice setup skipped user=%s (myself unknown)", self._username)
@@ -341,7 +305,6 @@ class MumbleConnection:
             encoder_ready = self._mumble.send_audio.encoder is not None
             if encoder_ready:
                 self._encoder_ready = True
-            self._start_pcm_writer()
             logger.info(
                 "Voice ready user=%s encoder_ready=%s buffer=%.2fs",
                 self._username,
@@ -378,6 +341,7 @@ class MumbleConnection:
     def _handle_disconnected(self) -> None:
         self._connected = False
         self._encoder_ready = False
+        self._discard_queued_pcm()
         if not self._accept_events:
             return
         logger.warning(
@@ -587,49 +551,68 @@ class MumbleConnection:
         return False
 
     async def send_pcm(self, data: bytes) -> None:
-        self._enqueue_pcm(data)
+        if data:
+            self._enqueue_pcm((data,))
 
     async def send_pcm_batch(self, chunks: list[bytes]) -> None:
-        self._enqueue_pcm(b"".join(chunks))
+        if chunks:
+            self._enqueue_pcm(chunks)
 
-    def _enqueue_pcm(self, data: bytes) -> None:
-        if not data or not self._stereo or not self._accept_events or not self._connected:
+    def _enqueue_pcm(self, frames: Sequence[bytes]) -> None:
+        with self._pcm_lock:
+            if not self._stereo or not self._connected:
+                return
+            available = _PCM_QUEUE_MAX - len(self._pcm_queue)
+            self._pcm_queue.extend(islice(frames, available))
+        if len(frames) > available:
+            logger.debug("Dropped PCM user=%s (audio queue full)", self._username)
+
+    def _pump_pcm(self, audio: Any) -> None:
+        """Feed and clear PyMumble's audio buffer on its own network thread."""
+        if not self._pcm_queue and self._pcm_clear_waiter is None:
             return
-        try:
-            self._pcm_queue.put_nowait((self._pcm_generation, data))
-        except queue.Full:
-            logger.debug("Dropped PCM user=%s (writer queue full)", self._username)
-
-    def _send_pcm_sync(self, data: bytes) -> None:
-        audio = getattr(self._mumble, "send_audio", None)
-        if self._accept_events and self._connected and audio is not None and audio.encoder:
-            audio.add_sound(data)
+        with self._pcm_lock:
+            waiter, self._pcm_clear_waiter = self._pcm_clear_waiter, None
+            if waiter is not None:
+                audio.clear_buffer()
+            if self._connected and audio.encoder:
+                for data in self._pcm_queue:
+                    audio.add_sound(data)
+            self._pcm_queue.clear()
+        self._complete_pcm_clear(waiter)
 
     def get_buffer_size(self) -> float:
         audio = getattr(self._mumble, "send_audio", None)
         if audio is None or not self._connected:
             return 0.0
-        return self._pcm_queue.qsize() * FRAME_DURATION_SEC + audio.get_buffer_size()
+        return len(self._pcm_queue) * FRAME_DURATION_SEC + audio.get_buffer_size()
 
     async def clear_send_audio(self) -> None:
-        if not self._accept_events:
-            return
-        self._pcm_generation += 1
-        self._drain_pcm_queue()
-        await self._run_sync(self._clear_send_audio_sync)
-
-    def _drain_pcm_queue(self) -> None:
-        while True:
-            try:
-                self._pcm_queue.get_nowait()
-            except queue.Empty:
-                break
-
-    def _clear_send_audio_sync(self) -> None:
         with self._pcm_lock:
-            audio = getattr(self._mumble, "send_audio", None)
-            if audio is not None:
-                audio.clear_buffer()
+            self._pcm_queue.clear()
+            if not self._stereo or not self._connected:
+                return
+            if self._pcm_clear_waiter is None:
+                self._pcm_clear_waiter = asyncio.get_running_loop().create_future()
+            waiter = self._pcm_clear_waiter
+        await asyncio.shield(waiter)
+
+    def _discard_queued_pcm(self) -> None:
+        with self._pcm_lock:
+            self._pcm_queue.clear()
+            waiter, self._pcm_clear_waiter = self._pcm_clear_waiter, None
+        self._complete_pcm_clear(waiter)
+
+    @staticmethod
+    def _complete_pcm_clear(waiter: asyncio.Future[None] | None) -> None:
+        if waiter is None or waiter.get_loop().is_closed():
+            return
+
+        def complete() -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        waiter.get_loop().call_soon_threadsafe(complete)
 
     def count_humans_in(self, channel_id: int, ignore_username: str | None = None) -> int:
         if self._mumble is None:

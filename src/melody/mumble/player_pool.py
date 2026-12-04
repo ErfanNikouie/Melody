@@ -144,6 +144,7 @@ class PlayerPool:
                     password,
                     reconnect=True,
                     stereo=True,
+                    opus_complexity=self._settings.mumble_opus_complexity,
                     certfile=self._settings.mumble_certfile,
                     keyfile=self._settings.mumble_keyfile,
                     on_text=None,

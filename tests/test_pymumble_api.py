@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import struct
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -40,17 +41,24 @@ def test_send_audio_replaces_sound_output() -> None:
     assert "sound_output" not in source
 
 
-def test_stereo_player_skips_incoming_voice_and_keeps_music_on_reconnect(monkeypatch) -> None:
+@pytest.mark.parametrize("complexity", [None, 7])
+def test_stereo_player_skips_incoming_voice_and_keeps_music_on_reconnect(
+    monkeypatch, complexity: int | None
+) -> None:
     client = _melody_client(stereo=True)
+    client.opus_complexity = complexity
     from mumble.constants import TCP_MSG_TYPE
     from mumble.mumble import MumbleUDP
     from mumble.Mumble_pb2 import ChannelState, CodecVersion, TextMessage, UserState
     from mumble.MumbleUDP_pb2 import Audio
+    from opuslib import Encoder
 
     parse_voice = Mock(side_effect=AssertionError("incoming voice reached the audio parser"))
     monkeypatch.setattr(MumbleUDP, "decode_message", parse_voice)
     on_text = Mock()
     client.callbacks.text_message_received.set_handler(on_text)
+    if complexity is None:
+        complexity = Encoder(48_000, 2, client.get_codec_profile()).complexity
 
     for _ in range(2):
         client.init_connection()
@@ -75,9 +83,10 @@ def test_stereo_player_skips_incoming_voice_and_keeps_music_on_reconnect(monkeyp
         codec = CodecVersion(alpha=0, beta=0, prefer_alpha=False, opus=True)
         client.dispatch_control_message(TCP_MSG_TYPE.CodecVersion, codec.SerializeToString())
         assert client.send_audio.encoder is not None
+        assert client.send_audio.encoder.complexity == complexity
         client.control_socket = Mock()
         client.control_socket.send.side_effect = len
-        client.send_audio.set_audio_per_packet(FRAME_DURATION_SEC)
+        assert client.send_audio.audio_per_packet == FRAME_DURATION_SEC
         client.send_audio.add_sound(bytes(PCM_FRAME_BYTES))
         client.send_audio.send_audio()
 
@@ -110,6 +119,38 @@ def test_voice_setup_only_requests_unmute_when_needed(muted) -> None:
         }
     else:
         client.execute_command.assert_not_called()
+
+
+async def test_pcm_clear_runs_on_the_sender_before_feeding_new_frames() -> None:
+    connection = MumbleConnection("localhost", 64738, "Player", "")
+    connection._connected = True
+    audio = Mock(encoder=True)
+    await connection.send_pcm(b"old")
+    clearing = asyncio.create_task(connection.clear_send_audio())
+    await asyncio.sleep(0)
+    assert not clearing.done()
+
+    await connection.send_pcm_batch([b"new-1", b"new-2"])
+    await asyncio.to_thread(connection._pump_pcm, audio)
+    await clearing
+
+    assert audio.method_calls == [
+        call.clear_buffer(),
+        call.add_sound(b"new-1"),
+        call.add_sound(b"new-2"),
+    ]
+
+
+async def test_disconnect_completes_pending_pcm_clear() -> None:
+    connection = MumbleConnection("localhost", 64738, "Player", "")
+    connection._connected = True
+    clearing = asyncio.create_task(connection.clear_send_audio())
+    await asyncio.sleep(0)
+
+    await asyncio.to_thread(connection._handle_disconnected)
+
+    await asyncio.wait_for(clearing, timeout=1)
+    assert connection.get_buffer_size() == 0
 
 
 def _melody_client(*, stereo: bool):

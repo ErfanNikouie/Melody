@@ -188,6 +188,7 @@ pytest
 | `PCM_TARGET_BUFFER_MS` | No | `80` | Target Mumble outbound audio buffer before pacing |
 | `PCM_MAX_PREBUFFER_FRAMES` | No | `6` | Max PCM frames to buffer before playback starts |
 | `PCM_PREBUFFER_BATCH_SIZE` | No | `1` | PCM frames per send during prebuffer |
+| `MUMBLE_OPUS_COMPLEXITY` | No | Opus default | Encoding effort (0–10). Lower values trade audio quality for less CPU |
 | `SEARCH_RELEVANCE_PERCENT` | No | `85` | Weight for title/artist match (0–100) |
 | `SEARCH_POPULARITY_PERCENT` | No | `15` | Weight for play count / rating (0–100) |
 | `SEARCH_RESULTS_LIMIT` | No | `10` | Default results per search page, capped at 50 |
