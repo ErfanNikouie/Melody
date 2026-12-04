@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 from melody.commands.messages import (
     format_help,
@@ -44,10 +44,12 @@ class CommandHandler:
         search: SearchService,
         *,
         command_prefix: str = "m/",
+        command_aliases: Mapping[str, str] | None = None,
         list_window_size: int = 50,
     ) -> None:
         self._search = search
         self._command_prefix = command_prefix
+        self._command_aliases = command_aliases
         self._list_window_size = list_window_size
 
     def start_search_tasks(self, commands: list[ParsedCommand]) -> dict[int, SearchTask]:
@@ -137,7 +139,7 @@ class CommandHandler:
             return False
 
         if name == "help":
-            await feedback(format_help(self._command_prefix))
+            await feedback(format_help(self._command_prefix, self._command_aliases))
             return False
 
         if name in ("quit", "exit"):

@@ -3,26 +3,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from html import unescape
 
-from melody.models import MAX_SEARCH_PAGE, MAX_SEARCH_PAGE_SIZE, CommandOptions, ParsedCommand
-
-KNOWN_COMMANDS = frozenset(
-    {
-        "play",
-        "search",
-        "stop",
-        "pause",
-        "resume",
-        "next",
-        "back",
-        "list",
-        "current",
-        "volume",
-        "help",
-        "quit",
-        "exit",
-    }
+from melody.models import (
+    KNOWN_COMMANDS,
+    MAX_SEARCH_PAGE,
+    MAX_SEARCH_PAGE_SIZE,
+    CommandOptions,
+    ParsedCommand,
 )
 
 OPTION_MAP: dict[str, str] = {
@@ -48,10 +37,11 @@ _PAGE_OPTIONS = {
 class CommandParser:
     """Parse prefixed chat commands into structured commands."""
 
-    def __init__(self, prefixes: list[str]) -> None:
+    def __init__(self, prefixes: list[str], aliases: Mapping[str, str] | None = None) -> None:
         self._prefixes = [
             (prefix.lower(), len(prefix)) for prefix in sorted(prefixes, key=len, reverse=True)
         ]
+        self._commands = {**(aliases or {}), **{name: name for name in KNOWN_COMMANDS}}
 
     def parse(self, message: str) -> ParsedCommand | None:
         """Return ParsedCommand if message is a bot command, else None."""
@@ -80,8 +70,8 @@ class CommandParser:
         tokens = line.split()
         if not tokens:
             return None
-        command_name = tokens[0].lower()
-        if command_name not in KNOWN_COMMANDS:
+        command_name = self._commands.get(tokens[0].lower())
+        if command_name is None:
             return None
         try:
             options, query = self._extract_options(tokens[1:], search=command_name == "search")

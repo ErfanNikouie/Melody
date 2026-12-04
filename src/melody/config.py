@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import re
+from functools import cached_property
+
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from melody.models import PlayerMode
+from melody.models import KNOWN_COMMANDS, PlayerMode
+
+_COMMAND_ALIAS = re.compile(r"\w[\w-]*")
 
 
 class Settings(BaseSettings):
@@ -24,6 +30,19 @@ class Settings(BaseSettings):
 
     # Commands
     command_prefixes: str = Field(default="m/,melody/,/", alias="COMMAND_PREFIXES")
+    override_play_alias: str = Field(default="", alias="OVERRIDE_PLAY_ALIAS")
+    override_search_alias: str = Field(default="", alias="OVERRIDE_SEARCH_ALIAS")
+    override_stop_alias: str = Field(default="", alias="OVERRIDE_STOP_ALIAS")
+    override_pause_alias: str = Field(default="", alias="OVERRIDE_PAUSE_ALIAS")
+    override_resume_alias: str = Field(default="", alias="OVERRIDE_RESUME_ALIAS")
+    override_next_alias: str = Field(default="", alias="OVERRIDE_NEXT_ALIAS")
+    override_back_alias: str = Field(default="", alias="OVERRIDE_BACK_ALIAS")
+    override_list_alias: str = Field(default="", alias="OVERRIDE_LIST_ALIAS")
+    override_current_alias: str = Field(default="", alias="OVERRIDE_CURRENT_ALIAS")
+    override_volume_alias: str = Field(default="", alias="OVERRIDE_VOLUME_ALIAS")
+    override_help_alias: str = Field(default="", alias="OVERRIDE_HELP_ALIAS")
+    override_quit_alias: str = Field(default="", alias="OVERRIDE_QUIT_ALIAS")
+    override_exit_alias: str = Field(default="", alias="OVERRIDE_EXIT_ALIAS")
 
     # Playback
     disconnect_grace_period: float = Field(default=300.0, alias="DISCONNECT_GRACE_PERIOD")
@@ -134,6 +153,45 @@ class Settings(BaseSettings):
         """Return command prefixes sorted longest-first for greedy matching."""
         parts = [p.strip() for p in self.command_prefixes.split(",") if p.strip()]
         return sorted(parts, key=len, reverse=True)
+
+    @model_validator(mode="after")
+    def validate_command_aliases(self) -> Settings:
+        _ = self.command_aliases
+        return self
+
+    @cached_property
+    def command_aliases(self) -> dict[str, str]:
+        """Return configured aliases keyed by their case-insensitive spelling."""
+        aliases: dict[str, str] = {}
+        for command in sorted(KNOWN_COMMANDS):
+            variable = f"OVERRIDE_{command.upper()}_ALIAS"
+            value = getattr(self, variable.lower()).strip()
+            for entry in _split_aliases(value, variable):
+                alias = entry.strip().lower()
+                if not alias:
+                    continue
+                if not _COMMAND_ALIAS.fullmatch(alias):
+                    raise ValueError(f"{variable} has an invalid command alias {entry!r}")
+                if alias == command:
+                    continue
+                if alias in KNOWN_COMMANDS:
+                    raise ValueError(f"{variable} conflicts with the built-in command {alias!r}")
+                other = aliases.setdefault(alias, command)
+                if other != command:
+                    raise ValueError(f"{variable} alias {alias!r} is already assigned to {other}")
+        return aliases
+
+
+def _split_aliases(value: str, variable: str) -> list[str]:
+    if not value.startswith("["):
+        return value.split(",")
+    try:
+        entries = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{variable} requires a valid JSON list of strings") from exc
+    if not all(isinstance(entry, str) for entry in entries):
+        raise ValueError(f"{variable} requires a JSON list of strings")
+    return entries
 
 
 def get_settings() -> Settings:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from html import escape
 
 from melody.models import PlaybackState, PlaybackStatus, QueueItem, SearchMatch, Track
@@ -306,7 +306,7 @@ def _volume_bar(level: int) -> str:
     return "█" * filled + "░" * (10 - filled)
 
 
-def format_help(prefix: str = "m/") -> str:
+def format_help(prefix: str = "m/", aliases: Mapping[str, str] | None = None) -> str:
     """Full command reference for the help command."""
     p = _e(prefix)
     lines = [
@@ -338,4 +338,11 @@ def format_help(prefix: str = "m/") -> str:
         f"<code>{p}play -p workout -r -s</code>",
         f"<code>{p}volume 50</code>",
     ]
+    if aliases:
+        by_command: dict[str, list[str]] = {}
+        for alias, command in aliases.items():
+            by_command.setdefault(command, []).append(f"<code>{p}{_e(alias)}</code>")
+        lines.extend(["─" * 28, "<b>Command aliases</b>"])
+        for command, names in sorted(by_command.items()):
+            lines.append(f"<code>{p}{_e(command)}</code> → {', '.join(names)}")
     return "<br/>".join(lines)

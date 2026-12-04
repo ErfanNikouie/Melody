@@ -217,6 +217,21 @@ Commands use a configured prefix:
 | `help` | Show all commands and usage |
 | `quit` / `exit` | Stop, leave channel, destroy session |
 
+### Command aliases
+
+Set `OVERRIDE_<COMMAND>_ALIAS` in `.env` to a comma-separated list or a JSON array.
+
+```dotenv
+OVERRIDE_PLAY_ALIAS=p,enqueue
+OVERRIDE_SEARCH_ALIAS='["find","lookup"]'
+```
+
+With the default prefixes, `m/p`, `m/enqueue`, and `m/play` all run `play`.
+Aliases are case-insensitive and appear in `help`. Use a single word per alias
+with letters, digits, underscores, or hyphens, starting with a letter, digit, or underscore.
+Each name can refer to only one command. Restart Melody to load changes. For Docker Compose,
+recreate the container to load the updated `.env`.
+
 ### Options
 
 | Option | Description |

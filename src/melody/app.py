@@ -29,7 +29,8 @@ class MelodyApp:
             settings.subsonic_password,
         )
         prefixes = settings.prefixes
-        self._parser = CommandParser(prefixes)
+        aliases = settings.command_aliases
+        self._parser = CommandParser(prefixes, aliases)
         self._search = SearchService(
             self._subsonic,
             weights=SearchWeights(
@@ -42,6 +43,7 @@ class MelodyApp:
         self._handler = CommandHandler(
             self._search,
             command_prefix=prefix,
+            command_aliases=aliases,
             list_window_size=settings.list_window_size,
         )
         self._pool = PlayerPool(settings, self._subsonic)

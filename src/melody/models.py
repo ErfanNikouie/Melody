@@ -5,6 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
+KNOWN_COMMANDS = frozenset(
+    {
+        "play", "search", "stop", "pause", "resume", "next", "back",
+        "list", "current", "volume", "help", "quit", "exit",
+    }
+)
+
 
 class RepeatMode(str, Enum):
     OFF = "off"
