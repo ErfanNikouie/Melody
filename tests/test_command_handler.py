@@ -8,7 +8,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from melody.commands.handler import CommandHandler
-from melody.models import Album, CommandOptions, ParsedCommand, QueueItem, SearchMatch, Track
+from melody.commands.parser import CommandParser
+from melody.models import (
+    Album,
+    CommandOptions,
+    ParsedCommand,
+    Playlist,
+    QueueItem,
+    SearchMatch,
+    Track,
+)
 from melody.playback.queue import QueueManager
 from melody.subsonic.errors import AlbumNotFoundError
 
@@ -186,6 +195,32 @@ async def test_play_when_busy_shows_queued() -> None:
     await asyncio.sleep(0)
 
     assert any("Queued" in text for text in session.messages)
+
+
+@pytest.mark.parametrize("already_playing", [False, True])
+async def test_play_shuffle_includes_the_first_playlist_track(
+    monkeypatch, already_playing: bool
+) -> None:
+    monkeypatch.setattr("melody.playback.queue.random.shuffle", list.reverse)
+    tracks = tuple(Track(id=str(i), title=f"Song {i}", artist="A") for i in range(1, 4))
+    playlist = Playlist(id="p1", name="Mix", tracks=tracks)
+    match = SearchMatch(kind="playlist", score=90, playlist=playlist)
+    handler = CommandHandler(search=_Search(match))
+    session = _Session()
+    if already_playing:
+        session.queue.enqueue([QueueItem(track=Track(id="0", title="Busy", artist="A"))])
+
+    command = CommandParser(["/"]).parse("/play -p -s Mix")
+    assert command is not None
+    await handler.handle(command, session)
+    await asyncio.sleep(0)
+
+    current = session.queue.current
+    assert current is not None
+    assert current.track.id == ("0" if already_playing else "3")
+    assert [item.track.id for item in session.queue.upcoming] == (
+        ["3", "2", "1"] if already_playing else ["2", "1"]
+    )
 
 
 @pytest.mark.asyncio

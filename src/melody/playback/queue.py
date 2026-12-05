@@ -97,13 +97,7 @@ class QueueManager:
         self.clear_history()
         self._source_playlist_id = source_playlist_id
         self._source_album_id = source_album_id
-        if not items:
-            return None
-        self._current = items[0]
-        self._extend_upcoming(items[1:])
-        if self._shuffle_enabled:
-            self._shuffle_upcoming()
-        return self._current
+        return self.enqueue(items)
 
     def enqueue(
         self,
@@ -120,13 +114,11 @@ class QueueManager:
         if not items:
             return self._current
 
-        if self._current is None:
-            self._current = items[0]
-            self._extend_upcoming(items[1:])
-        else:
-            self._extend_upcoming(items)
+        self._extend_upcoming(items)
         if self._shuffle_enabled:
             self._shuffle_upcoming()
+        if self._current is None and self._upcoming:
+            self._current = self._upcoming.popleft()
         return self._current
 
     def refill_after_repeat(self, items: list[QueueItem]) -> QueueItem | None:
